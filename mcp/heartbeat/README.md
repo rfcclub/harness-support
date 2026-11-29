@@ -1,0 +1,57 @@
+# heartbeat MCP server
+
+One stdio MCP server that every harness can load. It is the shared part of the heartbeat: tick state, a task queue, a daily log, the tick prompt and an optional memory recall command. Waking the host on a schedule is the job of each harness's own adapter (see below), because each harness accepts a pushed turn in a different way.
+
+No dependencies; Node 20 or newer.
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `heartbeat_status` | State, configuration and queue |
+| `heartbeat_tick` | Take the next queued task, or report idle |
+| `heartbeat_prompt` | The tick prompt: what to do on a scheduled tick |
+| `heartbeat_enqueue` | Add a task to the queue |
+| `heartbeat_clear_queue` | Empty the queue |
+| `heartbeat_log` / `heartbeat_read_log` | Append to and read today's log |
+| `heartbeat_recall` | Run the configured recall command with a query |
+
+## Configuration
+
+Everything lives under `HEARTBEAT_HOME` (default `~/.heartbeat`). Nothing in this folder is committed.
+
+- `config.json` (all fields optional):
+  ```json
+  { "enabled": true, "intervalMinutes": 60, "startDelayMinutes": 5, "promptFile": "<path>", "onlyIn": ["<project dir>"] }
+  ```
+  `onlyIn` limits ticking to hosts started in those directories (or below them); without it every host ticks.
+- `prompt.md`: the tick prompt. Without it a generic English prompt is used. Keep your own prompt here, outside any repository.
+- `state.json`, `queue.json`, `logs/YYYY/MM/YYYY-MM-DD.md`: written by the server.
+
+Environment:
+
+| Variable | Meaning |
+|---|---|
+| `HEARTBEAT_HOME` | Where the files above live |
+| `HEARTBEAT_RECALL_ARGV` | JSON array: the recall command; the query is appended as the last argument |
+| `HEARTBEAT_WAKE_METHOD` | Optional. A JSON-RPC notification method the host accepts as user input. When set, the server sends `{ "text": <tick prompt> }` with this method each time a tick is due |
+| `HEARTBEAT_WAKE_CHECK_MS` | How often a due tick is checked (default 60000) |
+
+## How each harness wakes
+
+| Harness | Wake path | Folder |
+|---|---|---|
+| Claude Code | A mod: a timer plus `$.prompt.submit`, which starts a turn once the session is idle | [claude/heartbeat](../../claude/heartbeat) |
+| Codex CLI | Only a build that accepts a user-input notification from an MCP server; set `HEARTBEAT_WAKE_METHOD` to that method. A stock build has no push path | [codex](../../codex) |
+| Pi, Omp | An extension: a timer plus `sendUserMessage` with `deliverAs: "followUp"` (planned, untested) | [pi](../../pi), [omp](../../omp) |
+| Reasonix | No push path found yet | [reasonix](../../reasonix) |
+
+## Register it
+
+Claude Code: the `claude/heartbeat` plugin registers it. Other harnesses: add a stdio server that runs `node <repo>/mcp/heartbeat/server.mjs`.
+
+## Test
+
+```sh
+cd mcp/heartbeat && npm test
+```

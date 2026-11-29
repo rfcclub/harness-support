@@ -1,0 +1,13 @@
+{
+  "name": "harness-support",
+  "owner": {
+    "name": "rfcclub"
+  },
+  "plugins": [
+    {
+      "name": "heartbeat",
+      "source": "./claude/heartbeat",
+      "description": "Wake an idle Claude Code session on a schedule with the shared heartbeat tick prompt"
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "name": "heartbeat-mcp",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Heartbeat MCP server shared by every harness",
+  "bin": {
+    "heartbeat-mcp": "./server.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

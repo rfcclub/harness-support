@@ -1,0 +1,165 @@
+#!/usr/bin/env node
+// Heartbeat MCP server: one stdio server every harness can load. It keeps the
+// tick state, a task queue and a daily log, serves the tick prompt, and can
+// optionally wake its host by sending a notification when a tick is due.
+// No dependencies: newline-delimited JSON-RPC 2.0 over stdio.
+import { execFile } from "node:child_process";
+import { createInterface } from "node:readline";
+import * as core from "./lib/core.mjs";
+
+const VERSION = "0.2.0";
+const home = core.heartbeatHome();
+const wakeMethod = process.env.HEARTBEAT_WAKE_METHOD || "";
+const wakeCheckMs = Number(process.env.HEARTBEAT_WAKE_CHECK_MS) || 60_000;
+const startedAt = Date.now();
+
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
+const text = (value) => ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }] });
+
+function recallArgv() {
+  try {
+    const argv = JSON.parse(process.env.HEARTBEAT_RECALL_ARGV || "null");
+    return Array.isArray(argv) && argv.length > 0 && argv.every((a) => typeof a === "string") ? argv : null;
+  } catch {
+    return null;
+  }
+}
+
+function runRecall(query) {
+  const argv = recallArgv();
+  if (!argv) return Promise.resolve({ status: "unconfigured" });
+  return new Promise((resolve) => {
+    execFile(argv[0], [...argv.slice(1), query], { timeout: 10_000, maxBuffer: 1 << 20 }, (err, stdout) => {
+      if (err) resolve({ status: "failed", reason: err.killed ? "timeout" : `exit ${err.code ?? "error"}` });
+      else resolve({ status: "ok", output: stdout.trim().slice(0, 20_000) });
+    });
+  });
+}
+
+const tools = {
+  heartbeat_status: {
+    description: "Get heartbeat state, configuration and queue",
+    inputSchema: { type: "object", properties: {} },
+    run: async () => text({ state: await core.readState(home), config: await core.readConfig(home), queue: await core.listQueue(home) }),
+  },
+  heartbeat_tick: {
+    description: "Take the next queued task, or report idle; records the tick time",
+    inputSchema: { type: "object", properties: {} },
+    run: async () => {
+      const task = await core.dequeue(home);
+      await core.writeState(home, { last_tick: new Date().toISOString(), mode: task ? "active" : "idle" });
+      if (task) await core.appendLog(home, `tick: dequeued "${task}"`);
+      return text(task ? { status: "task", task } : { status: "idle" });
+    },
+  },
+  heartbeat_prompt: {
+    description: "Return the tick prompt: what to do on a scheduled tick",
+    inputSchema: { type: "object", properties: {} },
+    run: async () => text(await core.readPrompt(await core.readConfig(home))),
+  },
+  heartbeat_enqueue: {
+    description: "Add a task to the heartbeat queue",
+    inputSchema: { type: "object", properties: { task: { type: "string", minLength: 1 } }, required: ["task"] },
+    run: async ({ task }) => {
+      if (typeof task !== "string" || !task.trim()) throw new Error("task must be a non-empty string");
+      const length = await core.enqueue(home, task);
+      await core.appendLog(home, `enqueue: "${task}"`);
+      return text({ queued: task, length });
+    },
+  },
+  heartbeat_clear_queue: {
+    description: "Remove every queued task",
+    inputSchema: { type: "object", properties: {} },
+    run: async () => {
+      await core.clearQueue(home);
+      await core.appendLog(home, "queue cleared");
+      return text({ cleared: true });
+    },
+  },
+  heartbeat_log: {
+    description: "Append one line to today's heartbeat log",
+    inputSchema: { type: "object", properties: { entry: { type: "string", minLength: 1 } }, required: ["entry"] },
+    run: async ({ entry }) => {
+      if (typeof entry !== "string" || !entry.trim()) throw new Error("entry must be a non-empty string");
+      await core.appendLog(home, entry);
+      return text({ logged: true });
+    },
+  },
+  heartbeat_read_log: {
+    description: "Read today's heartbeat log",
+    inputSchema: { type: "object", properties: {} },
+    run: async () => text((await core.readLog(home)) || "(no entries today)"),
+  },
+  heartbeat_recall: {
+    description: "Query the configured memory recall command (HEARTBEAT_RECALL_ARGV) before acting on a tick",
+    inputSchema: { type: "object", properties: { query: { type: "string", minLength: 1 } }, required: ["query"] },
+    run: async ({ query }) => {
+      if (typeof query !== "string" || !query.trim()) throw new Error("query must be a non-empty string");
+      return text(await runRecall(query));
+    },
+  },
+};
+
+async function handle(msg) {
+  const { id, method, params } = msg;
+  const reply = (result) => id !== undefined && send({ jsonrpc: "2.0", id, result });
+  const fail = (code, message) => id !== undefined && send({ jsonrpc: "2.0", id, error: { code, message } });
+  switch (method) {
+    case "initialize":
+      return reply({
+        protocolVersion: params?.protocolVersion || "2025-06-18",
+        capabilities: { tools: {} },
+        serverInfo: { name: "heartbeat", version: VERSION },
+      });
+    case "ping":
+      return reply({});
+    case "tools/list":
+      return reply({ tools: Object.entries(tools).map(([name, t]) => ({ name, description: t.description, inputSchema: t.inputSchema })) });
+    case "tools/call": {
+      const tool = tools[params?.name];
+      if (!tool) return fail(-32602, `unknown tool: ${params?.name}`);
+      try {
+        return reply(await tool.run(params?.arguments ?? {}));
+      } catch (err) {
+        return reply({ ...text(String(err?.message ?? err)), isError: true });
+      }
+    }
+    default:
+      if (method?.startsWith("notifications/")) return;
+      return fail(-32601, `method not found: ${method}`);
+  }
+}
+
+// Optional wake: when HEARTBEAT_WAKE_METHOD names a notification the host
+// accepts, send { text: <tick prompt> } with that method when a tick is due.
+async function wakeIfDue() {
+  const cfg = await core.readConfig(home);
+  const state = await core.readState(home);
+  const lastFireAt = state.wake_last_fire_at ? Date.parse(state.wake_last_fire_at) : null;
+  if (!core.allowedHere(cfg, process.cwd())) return;
+  if (!core.isDue({ now: Date.now(), startedAt, lastFireAt, pendingSince: null, cfg })) return;
+  await core.writeState(home, { wake_last_fire_at: new Date().toISOString() });
+  send({ jsonrpc: "2.0", method: wakeMethod, params: { text: await core.readPrompt(cfg) } });
+  await core.appendLog(home, "wake: tick sent");
+}
+
+let wakeTimer = null;
+if (wakeMethod) {
+  wakeTimer = setInterval(() => wakeIfDue().catch((err) => process.stderr.write(`heartbeat wake failed: ${err?.message ?? err}\n`)), wakeCheckMs);
+}
+
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } });
+  }
+  handle(msg).catch((err) => process.stderr.write(`heartbeat: ${err?.message ?? err}\n`));
+});
+rl.on("close", () => {
+  if (wakeTimer) clearInterval(wakeTimer);
+  process.exit(0);
+});

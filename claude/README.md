@@ -1,3 +1,29 @@
 # claude
 
-Support for this harness. Nothing here yet.
+## heartbeat
+
+A Claude Code plugin with a mod that keeps a session working on a schedule, plus the shared [heartbeat MCP server](../mcp/heartbeat).
+
+Every minute the mod checks whether a tick is due. When one is, it submits the tick prompt with `$.prompt.submit`. Claude Code starts that prompt as a turn of its own once the session is idle, so a tick never interrupts running work, and no launch flag or session-scoped scheduled task is needed.
+
+- Only interactive sessions tick; `claude -p` and SDK runs do not.
+- The last tick time is kept in the plugin store per working directory, so a reload or a restart does not tick twice within one interval, and two sessions in the same directory share one schedule.
+- Configuration and the prompt are the shared ones in `HEARTBEAT_HOME` (see the MCP server's README). Use `onlyIn` to keep the heartbeat to the project where it should run.
+
+### Install
+
+From a clone of this repository:
+
+```sh
+claude plugin marketplace add <path to this repository>
+claude plugin install heartbeat@harness-support
+```
+
+A marketplace added from a folder is read in place, so `/reload-plugins` picks up edits. The plugin's MCP server entry points at `../../mcp/heartbeat/server.mjs` inside the clone.
+
+### Check and test
+
+```sh
+claude plugin validate claude/heartbeat
+claude plugin test claude/heartbeat
+```

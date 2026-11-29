@@ -76,6 +76,27 @@ test('disabled or outside onlyIn never ticks', async ($, on) => {
   expect(submitted).toEqual([])
 })
 
+test('a plugin loaded mid-session arms on the first completed turn', async ($, on) => {
+  const { clock, submitted } = world(on, {
+    [`${HOME}/.heartbeat/config.json`]: JSON.stringify({ startDelayMinutes: 0 }),
+    [`${HOME}/.heartbeat/prompt.md`]: 'tick text',
+  })
+  const statuses: unknown[] = []
+  on('ui.status', (_, e) => {
+    statuses.push(e)
+    return { value: undefined }
+  })
+  on('session.surfaces', () => ({ value: ['terminal'] }))
+  on('session.cwd', () => ({ value: CWD }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  await clock.advance(5 * MIN)
+  expect(submitted).toEqual([])
+  await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  expect(statuses.length).toBeGreaterThan(0)
+  await clock.advance(1 * MIN)
+  expect(submitted).toEqual(['tick text'])
+})
+
 test('a tick recorded before a restart is not repeated inside the interval', async ($, on) => {
   const clock = mock.clock(on, { now: 10 * MIN })
   mock.store(on, { [`tick:${CWD}`]: { lastFireAt: 0 } })

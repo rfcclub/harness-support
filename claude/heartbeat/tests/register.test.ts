@@ -185,8 +185,9 @@ test('no tick while the session is busy or waiting on the person', async ($, on)
 
 test('activity recorded by another session in the same folder does not hold this tick', async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 })
-  // What a second session in the same folder leaves in the shared store.
-  mock.store(on, { [`activity:${CWD}`]: 1_000_000 })
+  // What a second session in the same folder leaves in the shared store, both
+  // keyed by its own session id and under the older folder-only key.
+  mock.store(on, { [`activity:${CWD}:session-b`]: 1_000_000, [`activity:${CWD}`]: 1_000_000 })
   mock.env(on, { HOME })
   on('session.id', () => ({ value: SESSION }))
   const submitted: string[] = []

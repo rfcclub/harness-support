@@ -133,6 +133,12 @@ test("queue: items written without an id get a stable one", async () => {
   assert.equal(await core.removeTask(home, first.id), true);
 });
 
+test("queue: an empty or null id is replaced, not kept", async () => {
+  const home = await tmp();
+  await writeFile(join(home, "queue.json"), JSON.stringify([{ id: "", task: "a", enqueued_at: "x" }, { id: null, task: "b", enqueued_at: "x" }]));
+  for (const item of await core.listItems(home)) assert.match(item.id, /^[0-9a-f]{8}$/);
+});
+
 test("sleep: sets and clears sleep_until", async () => {
   const home = await tmp();
   await core.sleepFor(home, 30, 0);

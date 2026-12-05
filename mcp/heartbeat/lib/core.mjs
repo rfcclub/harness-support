@@ -132,8 +132,8 @@ async function loadQueue(home) {
   if (!Array.isArray(q)) return [];
   // Items written before ids existed get one derived from their content.
   return q.map((item) => (item.id ? item : {
-    id: createHash("sha256").update(`${item.enqueued_at}\n${item.task}`).digest("hex").slice(0, 8),
     ...item,
+    id: createHash("sha256").update(`${item.enqueued_at}\n${item.task}`).digest("hex").slice(0, 8),
   }));
 }
 

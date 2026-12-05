@@ -1,5 +1,5 @@
 {
   "name": "heartbeat",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Wake an idle Claude Code session on a schedule with the shared heartbeat tick prompt"
 }

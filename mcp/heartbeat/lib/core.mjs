@@ -4,13 +4,15 @@
 import { readFile, writeFile, appendFile, mkdir, rename } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
 
 export const DEFAULT_PROMPT = [
   "[heartbeat] Scheduled tick.",
-  "1. If work is unfinished (a running script, a task you were given), continue it and do nothing else.",
-  "2. Otherwise read the live state of the work you are responsible for and do the single most valuable thing.",
-  "3. Keep every standing rule. Ask before destructive or irreversible actions.",
-  "4. Report to the owner only when there is a result worth reporting; otherwise stay silent.",
+  "1. If work is unfinished (a running script, a task you were given), continue it first.",
+  "2. Take tasks from the queue with heartbeat_tick, one after another, until it reports idle or you have done five.",
+  "3. If the queue has nothing due, read the live state of the work you are responsible for, queue concrete next steps and take them. If there is truly nothing, you may call heartbeat_sleep.",
+  "4. Keep every standing rule. Ask before destructive or irreversible actions.",
+  "5. Report to the owner only when there is a result worth reporting; otherwise stay silent.",
 ].join("\n");
 
 export const DEFAULT_CONFIG = Object.freeze({
@@ -40,7 +42,7 @@ async function writeJsonAtomic(path, value) {
   await rename(tmp, path);
 }
 
-function positive(value, fallback) {
+export function positive(value, fallback) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
@@ -97,38 +99,115 @@ export async function readState(home) {
   return { ...defaultState, ...(await readJson(join(home, "state.json"), {})) };
 }
 
-export async function writeState(home, patch) {
-  const next = { ...(await readState(home)), ...patch };
-  await writeJsonAtomic(join(home, "state.json"), next);
-  return next;
+// Read-modify-write of the state and queue files runs one at a time in this
+// process, so concurrent tool calls and the wake timer cannot lose updates.
+let writes = Promise.resolve();
+function serial(fn) {
+  const run = writes.then(fn);
+  writes = run.catch(() => {});
+  return run;
+}
+
+export function writeState(home, patch) {
+  return serial(async () => {
+    const next = { ...(await readState(home)), ...patch };
+    await writeJsonAtomic(join(home, "state.json"), next);
+    return next;
+  });
+}
+
+/**
+ * Whether the wake timer may send a tick now. The check and the record of it
+ * run as one step, so a sleep requested before it is never overtaken.
+ */
+export function claimWake(home, { startedAt, cfg, now = Date.now() }) {
+  return serial(async () => {
+    const state = await readState(home);
+    if (isAsleep(state, now)) return false;
+    const lastFireAt = state.wake_last_fire_at ? Date.parse(state.wake_last_fire_at) : null;
+    if (!isDue({ now, startedAt, lastFireAt, pendingSince: null, cfg })) return false;
+    await writeJsonAtomic(join(home, "state.json"), { ...state, wake_last_fire_at: new Date(now).toISOString() });
+    return true;
+  });
+}
+
+// ---- sleep ----
+/** No tick is sent until `minutes` from now; zero wakes at once. */
+export function sleepFor(home, minutes, now = Date.now()) {
+  return writeState(home, { sleep_until: minutes > 0 ? new Date(now + minutes * 60_000).toISOString() : null });
+}
+
+export function isAsleep(state, now = Date.now()) {
+  return Date.parse(state?.sleep_until ?? "") > now;
 }
 
 // ---- queue ----
 async function loadQueue(home) {
   const q = await readJson(join(home, "queue.json"), []);
-  return Array.isArray(q) ? q : [];
+  if (!Array.isArray(q)) return [];
+  // Items written before ids existed get one derived from their content.
+  return q.map((item) => (item.id ? item : {
+    ...item,
+    id: createHash("sha256").update(`${item.enqueued_at}\n${item.task}`).digest("hex").slice(0, 8),
+  }));
 }
 
-export async function enqueue(home, task) {
-  const q = await loadQueue(home);
-  q.push({ task, enqueued_at: new Date().toISOString() });
-  await writeJsonAtomic(join(home, "queue.json"), q);
-  return q.length;
+const saveQueue = (home, q) => writeJsonAtomic(join(home, "queue.json"), q);
+const isDueTask = (item, now) => !(Date.parse(item.not_before ?? "") > now);
+
+/** Adds a task, at the end unless `front`; `notBefore` holds it until that time. */
+export async function enqueue(home, task, { front = false, notBefore } = {}) {
+  const item = { id: randomUUID().slice(0, 8), task, enqueued_at: new Date().toISOString() };
+  if (notBefore !== undefined) {
+    const at = Date.parse(notBefore);
+    if (!Number.isFinite(at)) throw new Error("not_before must be a date and time, for example 2026-01-31T09:00:00Z");
+    item.not_before = new Date(at).toISOString();
+  }
+  return serial(async () => {
+    const q = await loadQueue(home);
+    if (front) q.unshift(item);
+    else q.push(item);
+    await saveQueue(home, q);
+    return { id: item.id, length: q.length };
+  });
 }
 
-export async function dequeue(home) {
-  const [first, ...rest] = await loadQueue(home);
-  if (!first) return null;
-  await writeJsonAtomic(join(home, "queue.json"), rest);
-  return first.task;
+/** Takes the first task that is due; tasks still waiting keep their place. */
+export function dequeue(home, now = Date.now()) {
+  return serial(async () => {
+    const q = await loadQueue(home);
+    const index = q.findIndex((item) => isDueTask(item, now));
+    if (index < 0) return null;
+    const [item] = q.splice(index, 1);
+    await saveQueue(home, q);
+    return item.task;
+  });
 }
+
+/** How many tasks are not yet due, and when the earliest one will be. */
+export async function queueWaiting(home, now = Date.now()) {
+  const times = (await loadQueue(home)).filter((item) => !isDueTask(item, now)).map((item) => item.not_before).sort();
+  return { waiting: times.length, next_due: times[0] ?? null };
+}
+
+export function removeTask(home, id) {
+  return serial(async () => {
+    const q = await loadQueue(home);
+    const rest = q.filter((item) => item.id !== id);
+    if (rest.length === q.length) return false;
+    await saveQueue(home, rest);
+    return true;
+  });
+}
+
+export const listItems = loadQueue;
 
 export async function listQueue(home) {
   return (await loadQueue(home)).map((item) => item.task);
 }
 
-export async function clearQueue(home) {
-  await writeJsonAtomic(join(home, "queue.json"), []);
+export function clearQueue(home) {
+  return serial(() => saveQueue(home, []));
 }
 
 // ---- daily log ----

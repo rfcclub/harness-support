@@ -3,10 +3,11 @@
 
 export const DEFAULT_PROMPT = [
   '[heartbeat] Scheduled tick.',
-  '1. If work is unfinished (a running script, a task you were given), continue it and do nothing else.',
-  '2. Otherwise read the live state of the work you are responsible for and do the single most valuable thing.',
-  '3. Keep every standing rule. Ask before destructive or irreversible actions.',
-  '4. Report to the owner only when there is a result worth reporting; otherwise stay silent.',
+  '1. If work is unfinished (a running script, a task you were given), continue it first.',
+  '2. Take tasks from the queue with heartbeat_tick, one after another, until it reports idle or you have done five.',
+  '3. If the queue has nothing due, read the live state of the work you are responsible for, queue concrete next steps and take them. If there is truly nothing, you may call heartbeat_sleep.',
+  '4. Keep every standing rule. Ask before destructive or irreversible actions.',
+  '5. Report to the owner only when there is a result worth reporting; otherwise stay silent.',
 ].join('\n')
 
 export type HeartbeatConfig = {
@@ -45,6 +46,15 @@ export function allowedHere(cfg: HeartbeatConfig, cwd: string): boolean {
   if (!cfg.onlyIn) return true
   const norm = (p: string) => p.replace(/\/+$/, '')
   return cfg.onlyIn.some(root => cwd === norm(root) || cwd.startsWith(norm(root) + '/'))
+}
+
+/** Whether <home>/state.json, as `heartbeat_sleep` writes it, asks for quiet at `now`. */
+export function isAsleep(stateText: string | undefined, now: number): boolean {
+  try {
+    return Date.parse(JSON.parse(stateText ?? '{}')?.sleep_until ?? '') > now
+  } catch {
+    return false
+  }
 }
 
 export function isDue(a: { now: number; startedAt: number; record: TickRecord; cfg: HeartbeatConfig }): boolean {

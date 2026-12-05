@@ -9,9 +9,11 @@ No dependencies; Node 20 or newer.
 | Tool | What it does |
 |---|---|
 | `heartbeat_status` | State, configuration and queue |
-| `heartbeat_tick` | Take the next queued task, or report idle |
+| `heartbeat_tick` | Take the first due task, or report idle (with how many tasks are waiting) |
 | `heartbeat_prompt` | The tick prompt: what to do on a scheduled tick |
-| `heartbeat_enqueue` | Add a task to the queue |
+| `heartbeat_enqueue` | Add a task; `front` puts it first, `not_before` holds it until a time |
+| `heartbeat_remove` | Remove one task by id |
+| `heartbeat_sleep` | Send no tick for a number of minutes; 0 wakes |
 | `heartbeat_clear_queue` | Empty the queue |
 | `heartbeat_log` / `heartbeat_read_log` | Append to and read today's log |
 | `heartbeat_recall` | Run the configured recall command with a query |

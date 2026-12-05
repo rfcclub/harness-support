@@ -55,7 +55,8 @@ test("initialize and tools/list name every heartbeat tool", async () => {
   const list = await s.call("tools/list", {});
   assert.deepEqual(list.result.tools.map((t) => t.name).sort(), [
     "heartbeat_clear_queue", "heartbeat_enqueue", "heartbeat_log", "heartbeat_prompt",
-    "heartbeat_read_log", "heartbeat_recall", "heartbeat_status", "heartbeat_tick",
+    "heartbeat_read_log", "heartbeat_recall", "heartbeat_remove", "heartbeat_sleep", "heartbeat_status",
+    "heartbeat_tick",
   ]);
   assert.equal((await s.call("nope", {})).error.code, -32601);
   await s.stop();
@@ -123,4 +124,37 @@ test("no wake method: no notification is ever sent", async () => {
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(s.messages.filter((m) => m.method).length, 0);
   await s.stop();
+});
+
+test("not_before, remove and sleep over the wire", async () => {
+  const home = await tmp();
+  const s = start({ HEARTBEAT_HOME: home });
+  const due = new Date(Date.now() + 3_600_000).toISOString();
+  const added = JSON.parse((await s.tool("heartbeat_enqueue", { task: "later", not_before: due })).value);
+  assert.deepEqual(JSON.parse((await s.tool("heartbeat_tick")).value), { status: "idle", waiting: 1, next_due: due });
+  assert.deepEqual(JSON.parse((await s.tool("heartbeat_remove", { id: added.id })).value), { removed: true });
+  assert.deepEqual(JSON.parse((await s.tool("heartbeat_tick")).value), { status: "idle" });
+  const slept = JSON.parse((await s.tool("heartbeat_sleep", { minutes: 45 })).value);
+  assert.ok(Date.parse(slept.sleep_until) > Date.now());
+  assert.equal((await s.tool("heartbeat_sleep", { minutes: -1 })).isError, true);
+  await s.stop();
+});
+
+test("wake: nothing is sent while asleep, and a negative check interval falls back", async () => {
+  const home = await tmp();
+  await writeFile(join(home, "config.json"), JSON.stringify({ startDelayMinutes: 0 }));
+  await writeFile(join(home, "state.json"), JSON.stringify({ sleep_until: new Date(Date.now() + 3_600_000).toISOString() }));
+  const s = start({ HEARTBEAT_HOME: home, HEARTBEAT_WAKE_METHOD: "test/wake", HEARTBEAT_WAKE_CHECK_MS: "20" });
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(s.messages.some((m) => m.method === "test/wake"), false);
+  await s.stop();
+  // With no start delay a tick is due at once, so a check interval of about
+  // 1 ms (what a negative value used to give) would send within the wait.
+  const other = await tmp();
+  await writeFile(join(other, "config.json"), JSON.stringify({ startDelayMinutes: 0 }));
+  const n = start({ HEARTBEAT_HOME: other, HEARTBEAT_WAKE_METHOD: "test/wake", HEARTBEAT_WAKE_CHECK_MS: "-5" });
+  await n.call("ping", {});
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(n.messages.some((m) => m.method === "test/wake"), false);
+  await n.stop();
 });

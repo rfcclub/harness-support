@@ -93,6 +93,8 @@ test('a plugin loaded mid-session arms on the first completed turn', async ($, o
   expect(submitted).toEqual([])
   await $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
   expect(statuses.length).toBeGreaterThan(0)
+  await clock.advance(59 * MIN)
+  expect(submitted).toEqual([])
   await clock.advance(1 * MIN)
   expect(submitted).toEqual(['tick text'])
 })
@@ -117,4 +119,63 @@ test('a tick recorded before a restart is not repeated inside the interval', asy
   expect(submitted).toEqual([])
   await clock.advance(1 * MIN)
   expect(submitted).toHaveLength(1)
+})
+
+function activityWorld(on: On, state: { status: 'busy' | 'waiting' | 'idle' }) {
+  const w = world(on, {
+    [`${HOME}/.heartbeat/config.json`]: JSON.stringify({ intervalMinutes: 60, startDelayMinutes: 5 }),
+    [`${HOME}/.heartbeat/prompt.md`]: 'tick text',
+  })
+  on('ui.status', () => ({ value: undefined }))
+  on('session.cwd', () => ({ value: CWD }))
+  on('session.surfaces', () => ({ value: ['terminal'] }))
+  on('session.info', () => ({ value: { transcriptPath: '', state: { status: state.status } } }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  return w
+}
+
+const done = (turnId: string, agentId?: string) =>
+  ({ answer: 'done', durationMs: 1, isAborted: false, turnId, reason: 'answer' as const, ...(agentId ? { agentId } : {}) })
+
+test('a turn restarts the quiet interval, from its start and from its end', async ($, on) => {
+  const { clock, submitted } = activityWorld(on, { status: 'idle' })
+  await $.session.start({ cwd: CWD, surface: 'terminal', isInteractive: true })
+
+  await clock.advance(4 * MIN)
+  await $.turn.start({ text: 'work', turnId: 't1' })
+  await clock.advance(30 * MIN)
+  await $.turn.complete(done('t1'))
+  await clock.advance(59 * MIN)
+  expect(submitted).toEqual([])
+  await clock.advance(1 * MIN)
+  expect(submitted).toEqual(['tick text'])
+
+  await clock.advance(50 * MIN)
+  await $.turn.start({ text: 'more', turnId: 't2' })
+  await clock.advance(59 * MIN)
+  expect(submitted).toHaveLength(1)
+})
+
+test('a subagent turn does not count as activity of the main conversation', async ($, on) => {
+  const { clock, submitted } = activityWorld(on, { status: 'idle' })
+  await $.session.start({ cwd: CWD, surface: 'terminal', isInteractive: true })
+  await clock.advance(4 * MIN)
+  await $.turn.complete(done('s1', 'agent-1'))
+  await clock.advance(1 * MIN)
+  expect(submitted).toEqual(['tick text'])
+})
+
+test('no tick while the session is busy or waiting on the person', async ($, on) => {
+  const state: { status: 'busy' | 'waiting' | 'idle' } = { status: 'busy' }
+  const { clock, submitted } = activityWorld(on, state)
+  await $.session.start({ cwd: CWD, surface: 'terminal', isInteractive: true })
+  await clock.advance(180 * MIN)
+  expect(submitted).toEqual([])
+  state.status = 'waiting'
+  await clock.advance(60 * MIN)
+  expect(submitted).toEqual([])
+  state.status = 'idle'
+  await clock.advance(1 * MIN)
+  expect(submitted).toEqual(['tick text'])
 })

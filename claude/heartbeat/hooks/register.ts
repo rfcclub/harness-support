@@ -11,13 +11,30 @@ const CHECK_MS = 60_000
  * only once the session is idle, so a tick never interrupts running work.
  * The last tick time is kept in the plugin store per working directory, so a
  * reload or a restart does not tick twice inside one interval.
+ *
+ * A tick is for a quiet session: none is submitted while the session is busy or
+ * waiting on the person, or until a full interval has passed since the last turn
+ * of the main conversation started or ended. This gate is specific to this mod;
+ * the shared schedule rule in `isDue` is unchanged.
  */
 // Module state starts over on every reload, so the timer is armed again.
 let armed = false
+let armedCwd: string | undefined
+
+const activityKey = (cwd: string) => `activity:${cwd}`
+
+/** Records that the main conversation was just active, once the timer is armed. */
+async function markActivity($: EngineInterface): Promise<void> {
+  if (armedCwd === undefined) return
+  try {
+    await $.store.set(activityKey(armedCwd), await $.clock.now())
+  } catch {}
+}
 
 async function arm($: EngineInterface, cwd: string): Promise<void> {
   if (armed) return
   armed = true
+  armedCwd = cwd
 
   const startedAt = await $.clock.now()
   const home = (await $.env.get('HEARTBEAT_HOME')) || `${(await $.env.get('HOME')) ?? ''}/.heartbeat`
@@ -49,6 +66,11 @@ async function arm($: EngineInterface, cwd: string): Promise<void> {
       const record = ((await $.store.get(key)) ?? {}) as TickRecord
       const now = await $.clock.now()
       if (!isDue({ now, startedAt, record, cfg })) return
+      const activeAt = (await $.store.get(activityKey(cwd))) as number | undefined
+      if (activeAt != null && now - activeAt < cfg.intervalMinutes * 60_000) return
+      // A session that has not reported a state is not held back on that account.
+      const status = await $.session.info().then(info => info.state?.status, () => undefined)
+      if (status !== undefined && status !== 'idle') return
 
       await $.store.set(key, { lastFireAt: now, pendingSince: now })
       const text = (await readText(cfg.promptFile))?.trim() || DEFAULT_PROMPT
@@ -68,11 +90,18 @@ export const register: Register = on => {
     return result
   })
 
+  on('turn.start', async ($, e, next) => {
+    if (!e.agentId) await markActivity($)
+    return next(e)
+  })
+
   // A plugin installed while a session runs may load without a session.start;
   // the first completed turn arms it then.
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
-    if (!armed && !e.agentId && (await $.session.surfaces()).length > 0) await arm($, await $.session.cwd())
+    if (e.agentId) return result
+    if (!armed && (await $.session.surfaces()).length > 0) await arm($, await $.session.cwd())
+    await markActivity($)
     return result
   })
 }

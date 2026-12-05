@@ -3,6 +3,7 @@ import type { On } from 'claude-code'
 
 const HOME = '/tmp/heartbeat-test-home'
 const CWD = '/work/project'
+const SESSION = 'session-a'
 const MIN = 60_000
 
 type Files = Record<string, string>
@@ -11,6 +12,7 @@ function world(on: On, files: Files) {
   const clock = mock.clock(on, { now: 1_000_000 })
   mock.store(on)
   mock.env(on, { HOME })
+  on('session.id', () => ({ value: SESSION }))
   const submitted: string[] = []
   on('fs.read', (_, e) => {
     const text = files[e.path]
@@ -103,6 +105,7 @@ test('a tick recorded before a restart is not repeated inside the interval', asy
   const clock = mock.clock(on, { now: 10 * MIN })
   mock.store(on, { [`tick:${CWD}`]: { lastFireAt: 0 } })
   mock.env(on, { HOME })
+  on('session.id', () => ({ value: SESSION }))
   const submitted: string[] = []
   on('fs.read', (_, e) => {
     if (e.path.endsWith('config.json')) return { value: JSON.stringify({ startDelayMinutes: 0 }) }
@@ -178,4 +181,26 @@ test('no tick while the session is busy or waiting on the person', async ($, on)
   state.status = 'idle'
   await clock.advance(1 * MIN)
   expect(submitted).toEqual(['tick text'])
+})
+
+test('activity recorded by another session in the same folder does not hold this tick', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  // What a second session in the same folder leaves in the shared store.
+  mock.store(on, { [`activity:${CWD}`]: 1_000_000 })
+  mock.env(on, { HOME })
+  on('session.id', () => ({ value: SESSION }))
+  const submitted: string[] = []
+  on('fs.read', (_, e) => {
+    if (e.path.endsWith('config.json')) return { value: JSON.stringify({ startDelayMinutes: 5 }) }
+    throw new Error('ENOENT')
+  })
+  on('prompt.submit', (_, e) => {
+    submitted.push(e.text)
+    return { text: e.text }
+  })
+  on('ui.status', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: CWD, surface: 'terminal', isInteractive: true })
+  await clock.advance(5 * MIN)
+  expect(submitted).toHaveLength(1)
 })

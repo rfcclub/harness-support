@@ -14,20 +14,22 @@ const CHECK_MS = 60_000
  *
  * A tick is for a quiet session: none is submitted while the session is busy or
  * waiting on the person, or until a full interval has passed since the last turn
- * of the main conversation started or ended. This gate is specific to this mod;
+ * of this session's main conversation started or ended. This gate is specific to this mod;
  * the shared schedule rule in `isDue` is unchanged.
  */
 // Module state starts over on every reload, so the timer is armed again.
 let armed = false
 let armedCwd: string | undefined
 
-const activityKey = (cwd: string) => `activity:${cwd}`
+// The store is shared by every session, so the record is keyed by session too:
+// work in another session in the same folder is not this one's activity.
+const activityKey = async ($: EngineInterface, cwd: string) => `activity:${cwd}:${await $.session.id()}`
 
 /** Records that the main conversation was just active, once the timer is armed. */
 async function markActivity($: EngineInterface): Promise<void> {
   if (armedCwd === undefined) return
   try {
-    await $.store.set(activityKey(armedCwd), await $.clock.now())
+    await $.store.set(await activityKey($, armedCwd), await $.clock.now())
   } catch {}
 }
 
@@ -66,7 +68,7 @@ async function arm($: EngineInterface, cwd: string): Promise<void> {
       const record = ((await $.store.get(key)) ?? {}) as TickRecord
       const now = await $.clock.now()
       if (!isDue({ now, startedAt, record, cfg })) return
-      const activeAt = (await $.store.get(activityKey(cwd))) as number | undefined
+      const activeAt = (await $.store.get(await activityKey($, cwd))) as number | undefined
       if (activeAt != null && now - activeAt < cfg.intervalMinutes * 60_000) return
       // A session that has not reported a state is not held back on that account.
       const status = await $.session.info().then(info => info.state?.status, () => undefined)

@@ -205,3 +205,18 @@ test('activity recorded by another session in the same folder does not hold this
   await clock.advance(5 * MIN)
   expect(submitted).toHaveLength(1)
 })
+
+test('no tick while the shared state says to sleep', async ($, on) => {
+  const files: Files = {
+    [`${HOME}/.heartbeat/config.json`]: JSON.stringify({ startDelayMinutes: 0 }),
+    [`${HOME}/.heartbeat/prompt.md`]: 'tick text',
+    [`${HOME}/.heartbeat/state.json`]: JSON.stringify({ sleep_until: new Date(1_000_000 + 30 * MIN).toISOString() }),
+  }
+  const { clock, submitted } = world(on, files)
+  on('ui.status', () => ({ value: undefined }))
+  await $.session.start({ cwd: CWD, surface: 'terminal', isInteractive: true })
+  await clock.advance(29 * MIN)
+  expect(submitted).toEqual([])
+  await clock.advance(1 * MIN)
+  expect(submitted).toEqual(['tick text'])
+})

@@ -7,10 +7,10 @@ import { execFile } from "node:child_process";
 import { createInterface } from "node:readline";
 import * as core from "./lib/core.mjs";
 
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 const home = core.heartbeatHome();
 const wakeMethod = process.env.HEARTBEAT_WAKE_METHOD || "";
-const wakeCheckMs = Number(process.env.HEARTBEAT_WAKE_CHECK_MS) || 60_000;
+const wakeCheckMs = core.positive(process.env.HEARTBEAT_WAKE_CHECK_MS, 60_000);
 const startedAt = Date.now();
 
 const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
@@ -40,16 +40,18 @@ const tools = {
   heartbeat_status: {
     description: "Get heartbeat state, configuration and queue",
     inputSchema: { type: "object", properties: {} },
-    run: async () => text({ state: await core.readState(home), config: await core.readConfig(home), queue: await core.listQueue(home) }),
+    run: async () => text({ state: await core.readState(home), config: await core.readConfig(home), queue: await core.listItems(home) }),
   },
   heartbeat_tick: {
-    description: "Take the next queued task, or report idle; records the tick time",
+    description: "Take the first due task from the queue, or report idle; records the tick time",
     inputSchema: { type: "object", properties: {} },
     run: async () => {
       const task = await core.dequeue(home);
       await core.writeState(home, { last_tick: new Date().toISOString(), mode: task ? "active" : "idle" });
       if (task) await core.appendLog(home, `tick: dequeued "${task}"`);
-      return text(task ? { status: "task", task } : { status: "idle" });
+      if (task) return text({ status: "task", task });
+      const { waiting, next_due } = await core.queueWaiting(home);
+      return text(waiting ? { status: "idle", waiting, next_due } : { status: "idle" });
     },
   },
   heartbeat_prompt: {
@@ -59,12 +61,40 @@ const tools = {
   },
   heartbeat_enqueue: {
     description: "Add a task to the heartbeat queue",
-    inputSchema: { type: "object", properties: { task: { type: "string", minLength: 1 } }, required: ["task"] },
-    run: async ({ task }) => {
+    inputSchema: {
+      type: "object",
+      properties: {
+        task: { type: "string", minLength: 1 },
+        front: { type: "boolean", description: "Put the task at the head of the queue" },
+        not_before: { type: "string", description: "Date and time before which the task is not taken" },
+      },
+      required: ["task"],
+    },
+    run: async ({ task, front, not_before }) => {
       if (typeof task !== "string" || !task.trim()) throw new Error("task must be a non-empty string");
-      const length = await core.enqueue(home, task);
+      const { id, length } = await core.enqueue(home, task, { front: front === true, notBefore: not_before });
       await core.appendLog(home, `enqueue: "${task}"`);
-      return text({ queued: task, length });
+      return text({ queued: task, id, length });
+    },
+  },
+  heartbeat_remove: {
+    description: "Remove one queued task by its id (see heartbeat_status)",
+    inputSchema: { type: "object", properties: { id: { type: "string", minLength: 1 } }, required: ["id"] },
+    run: async ({ id }) => {
+      if (typeof id !== "string" || !id.trim()) throw new Error("id must be a non-empty string");
+      const removed = await core.removeTask(home, id);
+      if (removed) await core.appendLog(home, `removed task ${id}`);
+      return text({ removed });
+    },
+  },
+  heartbeat_sleep: {
+    description: "Send no tick for this many minutes (0 wakes at once; at most 1440)",
+    inputSchema: { type: "object", properties: { minutes: { type: "number", minimum: 0, maximum: 1440 } }, required: ["minutes"] },
+    run: async ({ minutes }) => {
+      if (typeof minutes !== "number" || !(minutes >= 0 && minutes <= 1440)) throw new Error("minutes must be between 0 and 1440");
+      const state = await core.sleepFor(home, minutes);
+      await core.appendLog(home, state.sleep_until ? `sleep until ${state.sleep_until}` : "woken");
+      return text({ sleep_until: state.sleep_until });
     },
   },
   heartbeat_clear_queue: {
@@ -132,9 +162,21 @@ async function handle(msg) {
 
 // Optional wake: when HEARTBEAT_WAKE_METHOD names a notification the host
 // accepts, send { text: <tick prompt> } with that method when a tick is due.
+let waking = false;
 async function wakeIfDue() {
+  if (waking) return;
+  waking = true;
+  try {
+    await wake();
+  } finally {
+    waking = false;
+  }
+}
+
+async function wake() {
   const cfg = await core.readConfig(home);
   const state = await core.readState(home);
+  if (core.isAsleep(state)) return;
   const lastFireAt = state.wake_last_fire_at ? Date.parse(state.wake_last_fire_at) : null;
   if (!core.allowedHere(cfg, process.cwd())) return;
   if (!core.isDue({ now: Date.now(), startedAt, lastFireAt, pendingSince: null, cfg })) return;

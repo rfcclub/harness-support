@@ -1,6 +1,6 @@
 {
   "name": "heartbeat-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Heartbeat MCP server shared by every harness",

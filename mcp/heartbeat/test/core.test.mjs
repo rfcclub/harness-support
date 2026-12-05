@@ -92,3 +92,54 @@ test("state: a patch merges with what is stored", async () => {
   await core.writeState(home, { last_tick: "t" });
   assert.deepEqual(await core.readState(home), { mode: "active", sleep_until: null, last_tick: "t" });
 });
+
+test("queue: concurrent enqueues and state patches lose nothing", async () => {
+  const home = await tmp();
+  await Promise.all(Array.from({ length: 20 }, (_, i) => core.enqueue(home, `t${i}`)));
+  assert.equal((await core.listQueue(home)).length, 20);
+  await Promise.all([core.writeState(home, { mode: "active" }), core.writeState(home, { last_tick: "t" })]);
+  assert.deepEqual(await core.readState(home), { mode: "active", sleep_until: null, last_tick: "t" });
+});
+
+test("queue: a task with not_before waits its turn without blocking due tasks", async () => {
+  const home = await tmp();
+  const later = new Date(10_000).toISOString();
+  await core.enqueue(home, "later", { notBefore: later });
+  await core.enqueue(home, "now");
+  assert.equal(await core.dequeue(home, 5_000), "now");
+  assert.equal(await core.dequeue(home, 5_000), null);
+  assert.deepEqual(await core.queueWaiting(home, 5_000), { waiting: 1, next_due: later });
+  assert.equal(await core.dequeue(home, 10_000), "later");
+  await assert.rejects(core.enqueue(home, "bad", { notBefore: "tomorrow-ish" }), /not_before/);
+});
+
+test("queue: front puts a task first; one task can be removed by id", async () => {
+  const home = await tmp();
+  const a = await core.enqueue(home, "a");
+  await core.enqueue(home, "b");
+  await core.enqueue(home, "urgent", { front: true });
+  assert.deepEqual(await core.listQueue(home), ["urgent", "a", "b"]);
+  assert.equal(await core.removeTask(home, a.id), true);
+  assert.equal(await core.removeTask(home, a.id), false);
+  assert.deepEqual(await core.listQueue(home), ["urgent", "b"]);
+});
+
+test("queue: items written without an id get a stable one", async () => {
+  const home = await tmp();
+  await writeFile(join(home, "queue.json"), JSON.stringify([{ task: "old", enqueued_at: "2026-01-01T00:00:00Z" }]));
+  const [first] = await core.listItems(home);
+  assert.match(first.id, /^[0-9a-f]{8}$/);
+  assert.equal((await core.listItems(home))[0].id, first.id);
+  assert.equal(await core.removeTask(home, first.id), true);
+});
+
+test("sleep: sets and clears sleep_until", async () => {
+  const home = await tmp();
+  await core.sleepFor(home, 30, 0);
+  const state = await core.readState(home);
+  assert.equal(state.sleep_until, new Date(30 * 60_000).toISOString());
+  assert.equal(core.isAsleep(state, 29 * 60_000), true);
+  assert.equal(core.isAsleep(state, 30 * 60_000), false);
+  await core.sleepFor(home, 0, 0);
+  assert.equal((await core.readState(home)).sleep_until, null);
+});

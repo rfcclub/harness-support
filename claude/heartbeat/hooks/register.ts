@@ -1,6 +1,6 @@
 import type { EngineInterface, Register } from 'claude-code'
 
-import { DEFAULT_PROMPT, allowedHere, isDue, parseConfig } from './schedule'
+import { DEFAULT_PROMPT, allowedHere, isAsleep, isDue, parseConfig } from './schedule'
 import type { TickRecord } from './schedule'
 
 const CHECK_MS = 60_000
@@ -68,6 +68,7 @@ async function arm($: EngineInterface, cwd: string): Promise<void> {
       const record = ((await $.store.get(key)) ?? {}) as TickRecord
       const now = await $.clock.now()
       if (!isDue({ now, startedAt, record, cfg })) return
+      if (isAsleep(await readText(`${home}/state.json`), now)) return
       const activeAt = (await $.store.get(await activityKey($, cwd))) as number | undefined
       if (activeAt != null && now - activeAt < cfg.intervalMinutes * 60_000) return
       // A session that has not reported a state is not held back on that account.

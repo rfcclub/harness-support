@@ -148,7 +148,11 @@ test("wake: nothing is sent while asleep, and a negative check interval falls ba
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(s.messages.some((m) => m.method === "test/wake"), false);
   await s.stop();
-  const n = start({ HEARTBEAT_HOME: await tmp(), HEARTBEAT_WAKE_METHOD: "test/wake", HEARTBEAT_WAKE_CHECK_MS: "-5" });
+  // With no start delay a tick is due at once, so a check interval of about
+  // 1 ms (what a negative value used to give) would send within the wait.
+  const other = await tmp();
+  await writeFile(join(other, "config.json"), JSON.stringify({ startDelayMinutes: 0 }));
+  const n = start({ HEARTBEAT_HOME: other, HEARTBEAT_WAKE_METHOD: "test/wake", HEARTBEAT_WAKE_CHECK_MS: "-5" });
   await n.call("ping", {});
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(n.messages.some((m) => m.method === "test/wake"), false);

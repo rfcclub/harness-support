@@ -116,6 +116,21 @@ export function writeState(home, patch) {
   });
 }
 
+/**
+ * Whether the wake timer may send a tick now. The check and the record of it
+ * run as one step, so a sleep requested before it is never overtaken.
+ */
+export function claimWake(home, { startedAt, cfg, now = Date.now() }) {
+  return serial(async () => {
+    const state = await readState(home);
+    if (isAsleep(state, now)) return false;
+    const lastFireAt = state.wake_last_fire_at ? Date.parse(state.wake_last_fire_at) : null;
+    if (!isDue({ now, startedAt, lastFireAt, pendingSince: null, cfg })) return false;
+    await writeJsonAtomic(join(home, "state.json"), { ...state, wake_last_fire_at: new Date(now).toISOString() });
+    return true;
+  });
+}
+
 // ---- sleep ----
 /** No tick is sent until `minutes` from now; zero wakes at once. */
 export function sleepFor(home, minutes, now = Date.now()) {

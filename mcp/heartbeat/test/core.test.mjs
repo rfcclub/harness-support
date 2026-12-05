@@ -139,6 +139,16 @@ test("queue: an empty or null id is replaced, not kept", async () => {
   for (const item of await core.listItems(home)) assert.match(item.id, /^[0-9a-f]{8}$/);
 });
 
+test("wake: a sleep requested first wins over a wake claim, and a due claim is taken once", async () => {
+  const home = await tmp();
+  const cfg = { enabled: true, intervalMinutes: 60, startDelayMinutes: 0 };
+  const [, claimed] = await Promise.all([core.sleepFor(home, 30), core.claimWake(home, { startedAt: 0, cfg })]);
+  assert.equal(claimed, false);
+  await core.sleepFor(home, 0);
+  const twice = await Promise.all([core.claimWake(home, { startedAt: 0, cfg }), core.claimWake(home, { startedAt: 0, cfg })]);
+  assert.deepEqual(twice, [true, false]);
+});
+
 test("sleep: sets and clears sleep_until", async () => {
   const home = await tmp();
   await core.sleepFor(home, 30, 0);

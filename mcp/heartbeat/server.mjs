@@ -175,12 +175,8 @@ async function wakeIfDue() {
 
 async function wake() {
   const cfg = await core.readConfig(home);
-  const state = await core.readState(home);
-  if (core.isAsleep(state)) return;
-  const lastFireAt = state.wake_last_fire_at ? Date.parse(state.wake_last_fire_at) : null;
   if (!core.allowedHere(cfg, process.cwd())) return;
-  if (!core.isDue({ now: Date.now(), startedAt, lastFireAt, pendingSince: null, cfg })) return;
-  await core.writeState(home, { wake_last_fire_at: new Date().toISOString() });
+  if (!(await core.claimWake(home, { startedAt, cfg }))) return;
   send({ jsonrpc: "2.0", method: wakeMethod, params: { text: await core.readPrompt(cfg) } });
   await core.appendLog(home, "wake: tick sent");
 }

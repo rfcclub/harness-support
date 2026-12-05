@@ -41,7 +41,7 @@ Environment:
 
 | Harness | Wake path | Folder |
 |---|---|---|
-| Claude Code | A mod: a timer plus `$.prompt.submit`, which starts a turn once the session is idle | [claude/heartbeat](../../claude/heartbeat) |
+| Claude Code | A mod: a timer plus `$.prompt.submit`, which starts a turn once the session is idle. No tick is sent while the session is busy or waiting on the person, or until a full interval has passed since the last turn | [claude/heartbeat](../../claude/heartbeat) |
 | Codex CLI | Only a build that accepts a user-input notification from an MCP server; set `HEARTBEAT_WAKE_METHOD` to that method. A stock build has no push path | [codex](../../codex) |
 | Pi, Omp | An extension: a timer plus `sendUserMessage` with `deliverAs: "followUp"` (planned, untested) | [pi](../../pi), [omp](../../omp) |
 | Reasonix | No push path found yet | [reasonix](../../reasonix) |

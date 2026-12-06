@@ -82,6 +82,29 @@ Wakes a running Antigravity CLI (`agy`) session when approved Telegram messages 
    Subsequent `SessionStart` and `PreInvocation` hooks keep `conversationId` updated while preserving those LS credentials for the lifetime of the `agy` server.
 5. DM your bot on Telegram to receive a 6-character pairing code, and approve it in your terminal with `telegram_pair_approve`.
 
+## Shared-server daemon & heartbeat (`daemon.mjs`)
+
+When running `agy` in shared-server mode (`AGY_ENABLE_SHARED_SERVER=1 agy server`), `daemon.mjs` runs as a persistent bridge alongside `agy server`:
+
+- Holds the exclusive Telegram `poller.lock` so polling stays alive across `agy server restart` and headless periods (MCP instances inside `agy` defer polling automatically and handle outbound tools).
+- Supports Telegram slash commands:
+  - `/model [id|substring|default]` — list available models (`agy models`) or pin a model for subsequent turns.
+  - `/new [prompt]` — start a fresh conversation on the shared server.
+  - `/compact [focus]` — summarize the active conversation into a fresh compact conversation and shrink the old one on disk.
+  - `/restart [--wait]` — restart the shared `agy` server and report the new PID and status.
+  - `/status` and `/help` — inspect server, conversation, model, and heartbeat status.
+- Runs a periodic heartbeat (default `AGY_HEARTBEAT_INTERVAL_MIN=55`, set `0` to disable) that ensures `agy server` is running, skips busy turns, resumes pending work, and reports progress to Telegram. Customize the prompt via `$TELEGRAM_HOME/heartbeat-prompt.txt` (supports `{{NOW}}`, `{{INTERVAL_MIN}}`, `{{CHAT_ID}}`).
+
+Key environment variables for `daemon.mjs`:
+- `TELEGRAM_HOME`: Telegram state directory (`$HOME/.telegram-mcp`).
+- `AGY_BIN`: path to `agy` binary.
+- `AGY_AGENT`: optional custom agent profile name.
+- `AGY_CWD`: working directory for turns.
+- `AGY_ADD_DIRS`: optional JSON array or colon-separated list of extra `--add-dir` paths.
+- `AGY_DANGEROUSLY_SKIP_PERMISSIONS`: set `1` to pass `--dangerously-skip-permissions`.
+- `AGY_HEARTBEAT_INTERVAL_MIN`: heartbeat interval in minutes (default `55`).
+- `AGY_HEARTBEAT_CHAT_ID`: optional explicit target chat ID for heartbeat reports.
+
 ## Test
 
 ```sh

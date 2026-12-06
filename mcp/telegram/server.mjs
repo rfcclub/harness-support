@@ -22,6 +22,7 @@ import {
   revokeUser,
   telegramHome,
   writeCursor,
+  writeLastOutbound,
 } from "./lib/store.mjs";
 import {
   createTelegramApi,
@@ -181,6 +182,8 @@ async function sendMediaHelper({ kind, args }) {
     }
   }
 
+  await writeLastOutbound(home, { chatId: chat_id, kind }).catch(() => {});
+
   return textResult({
     ok: true,
     kind,
@@ -292,6 +295,7 @@ const tools = {
         });
         sentIds.push(res.message_id);
       }
+      await writeLastOutbound(home, { chatId: chat_id, kind: "message" }).catch(() => {});
       return textResult({
         ok: true,
         chat_id,

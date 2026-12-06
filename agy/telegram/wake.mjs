@@ -10,6 +10,7 @@ import { appendFile, chmod, mkdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readCliServerDiscovery } from "./server-client.mjs";
 
 export function telegramHome(env = process.env) {
   return env.TELEGRAM_HOME || join(homedir(), ".telegram-mcp");
@@ -105,12 +106,23 @@ export async function deliverToAgy(payload, { home = telegramHome(), env = proce
   const overviewHint = `(AGY display note: start your visible reply with \`telegram · ${sender}: ${preview}\` and, if you reply on Telegram, a second line \`telegram · sent → ${chatId}: <short preview>\`.)`;
   const finalWakeText = `${wakeText}\n${overviewHint}`;
 
-  const { cmd, argsPrefix } = resolveAgentApiCommand(session, { fileExists });
+  const discovery = await readCliServerDiscovery(
+    session.appDataDir ? { ...env, ANTIGRAVITY_APP_DATA_DIR: session.appDataDir } : env,
+  );
+  const lsAddress = discovery?.lsAddress || session.lsAddress || "";
+  const csrfToken = discovery?.csrfToken || session.csrfToken || "";
+
+  const { cmd, argsPrefix } = resolveAgentApiCommand(
+    discovery?.exePath && !session.agentapiPath && !session.agentapiExe
+      ? { ...session, agentapiExe: discovery.exePath }
+      : session,
+    { fileExists },
+  );
   const args = [...argsPrefix, "send-message", "--title=Telegram", session.conversationId, finalWakeText];
   const childEnv = {
     ...env,
-    ...(session.lsAddress ? { ANTIGRAVITY_LS_ADDRESS: session.lsAddress } : {}),
-    ...(session.csrfToken ? { ANTIGRAVITY_CSRF_TOKEN: session.csrfToken } : {}),
+    ...(lsAddress ? { ANTIGRAVITY_LS_ADDRESS: lsAddress } : {}),
+    ...(csrfToken ? { ANTIGRAVITY_CSRF_TOKEN: csrfToken } : {}),
     ...(session.appDataDir ? { ANTIGRAVITY_APP_DATA_DIR: session.appDataDir } : {}),
     ANTIGRAVITY_CONVERSATION_ID: session.conversationId,
   };
@@ -118,7 +130,7 @@ export async function deliverToAgy(payload, { home = telegramHome(), env = proce
   await new Promise((resolve, reject) => {
     exec(cmd, args, { env: childEnv, timeout: 10_000, maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
       if (!err) return resolve();
-      const detail = redactSecret((stderr || stdout || err.message || "").trim().slice(0, 300), session.csrfToken);
+      const detail = redactSecret((stderr || stdout || err.message || "").trim().slice(0, 300), csrfToken);
       reject(new Error(`agentapi send-message failed: ${detail}`));
     });
   });

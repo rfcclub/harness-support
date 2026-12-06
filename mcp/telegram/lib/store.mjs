@@ -286,6 +286,19 @@ export async function writeCursor(home, lastReadId) {
   await writeJsonAtomic(join(home, "cursor.json"), { lastReadId, updatedAt: new Date().toISOString() });
 }
 
+export async function writeLastOutbound(home, { chatId, kind = "message" }) {
+  await writeJsonAtomic(join(home, "last-outbound.json"), {
+    chatId: String(chatId),
+    kind,
+    ts: Date.now(),
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+export async function readLastOutbound(home) {
+  return readJson(join(home, "last-outbound.json"), null);
+}
+
 export async function appendInbox(home, entry) {
   await ensureDir(home, 0o700);
   const inboxPath = join(home, "inbox.jsonl");

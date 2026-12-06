@@ -124,6 +124,7 @@ export function createAgyTelegramDaemon({
   let api = null;
   let poller = null;
   let heartbeatTimer = null;
+  let keepAliveTimer = null;
   let stopped = false;
   let queue = Promise.resolve();
   let pendingTurns = 0;
@@ -341,7 +342,6 @@ export function createAgyTelegramDaemon({
     heartbeatTimer = setInterval(() => {
       void runHeartbeatTick();
     }, ms);
-    heartbeatTimer.unref?.();
     log(`heartbeat scheduled every ${heartbeatIntervalMin}m (next: ${nextHeartbeatAt})`);
   }
 
@@ -366,6 +366,10 @@ export function createAgyTelegramDaemon({
     poller = fn.createPoller({ api, home, onMessage: onIncomingMessage, log });
     poller.start();
     scheduleHeartbeat();
+    // Keep the Node event loop alive while poller waits on unref'd lock-retry timers.
+    if (!heartbeatTimer) {
+      keepAliveTimer = setInterval(() => {}, 60_000);
+    }
     log(`daemon listening (home=${home}, agent=${agent || "default"})`);
   }
 
@@ -374,6 +378,10 @@ export function createAgyTelegramDaemon({
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
+    }
+    if (keepAliveTimer) {
+      clearInterval(keepAliveTimer);
+      keepAliveTimer = null;
     }
     if (poller) {
       await poller.stop();

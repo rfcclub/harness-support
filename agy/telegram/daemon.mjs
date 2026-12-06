@@ -48,6 +48,20 @@ export function parseAddDirs(raw) {
   return value.split(":").map((x) => x.trim()).filter(Boolean);
 }
 
+const AUTH_ERROR_RE =
+  /not logged into antigravity|unauthenticated|invalid_grant|token expired|re-?login|login required|authentication required|\b401\b/i;
+
+export function isAuthError(err) {
+  return AUTH_ERROR_RE.test(String(err?.message ?? err ?? ""));
+}
+
+export function isAuthHealthy(status) {
+  if (!status || typeof status !== "object") return true;
+  const auth = String(status.auth || "").trim().toLowerCase();
+  if (!auth) return true;
+  return auth === "ok";
+}
+
 export function buildDefaultHeartbeatPrompt({ chatId, intervalMin, nowIso }) {
   const lines = [
     `[heartbeat tick at ${nowIso}, interval=${intervalMin}m]`,
@@ -102,6 +116,7 @@ export function createAgyTelegramDaemon({
   heartbeatIntervalMin = env.AGY_HEARTBEAT_INTERVAL_MIN !== undefined
     ? Math.max(0, Number(env.AGY_HEARTBEAT_INTERVAL_MIN) || 0)
     : 55,
+  reloginHint = env.AGY_RELOGIN_HINT || "agy acp --login",
   apiBase = env.TELEGRAM_API_BASE || "https://api.telegram.org",
   log = (msg) => process.stderr.write(`[agy-telegram-daemon] ${new Date().toISOString()} ${msg}\n`),
   deps = {},
@@ -130,8 +145,31 @@ export function createAgyTelegramDaemon({
   let pendingTurns = 0;
   let lastHeartbeatAt = "";
   let nextHeartbeatAt = "";
+  let authAlertSent = false;
 
   const isQueueBusy = () => pendingTurns > 0;
+
+  function formatAuthAlert(detail) {
+    return [
+      `agy authentication needs attention (${detail || "not logged in"}).`,
+      `Run \`${reloginHint}\` on the host, then send /restart (or check /status).`,
+    ].join("\n");
+  }
+
+  async function maybeAlertAuthIssue(detail, { chatId = "", replyToMessageId } = {}) {
+    if (authAlertSent) return false;
+    let targetChat = String(chatId || "").trim();
+    if (!targetChat) {
+      const session = await fn.readAgySession(home).catch(() => ({}));
+      targetChat = await resolveHeartbeatChatId({ env, home, session, readAccessFn: fn.readAccess });
+    }
+    if (!targetChat) return false;
+    authAlertSent = true;
+    await sendTelegramReply(targetChat, formatAuthAlert(detail), replyToMessageId).catch((err) => {
+      log(`failed to send auth alert: ${err?.message ?? err}`);
+    });
+    return true;
+  }
 
   async function sendTelegramReply(chatId, text, replyToMessageId) {
     if (!api || !chatId || !String(text || "").trim()) return;
@@ -243,6 +281,10 @@ export function createAgyTelegramDaemon({
       const execCmd = async () => {
         try {
           await fn.handleSlashCommand(cmd, ctx);
+          if (cmd.name === "restart" || cmd.name === "status") {
+            const st = await fn.getServerStatus({ agyBin, env }).catch(() => null);
+            if (st && isAuthHealthy(st) && st.auth) authAlertSent = false;
+          }
         } catch (err) {
           log(`command /${cmd.name} error: ${err?.message ?? err}`);
           await sendTelegramReply(chatId, `/${cmd.name} failed: ${err?.message ?? err}`, entry.messageId).catch(() => {});
@@ -263,7 +305,13 @@ export function createAgyTelegramDaemon({
     void enqueueTurn(`chat:${entry.messageId || "msg"}`, async () => {
       try {
         await runChatTurn(entry);
+        authAlertSent = false;
       } catch (err) {
+        if (isAuthError(err)) {
+          authAlertSent = true;
+          await sendTelegramReply(chatId, formatAuthAlert(err?.message || "auth error"), entry.messageId).catch(() => {});
+          return;
+        }
         await sendTelegramReply(
           chatId,
           `Turn failed on agy server: ${err?.message ?? err}`,
@@ -285,6 +333,12 @@ export function createAgyTelegramDaemon({
       const ensured = await fn.ensureServerRunning({ agyBin, env });
       await fn.syncDiscoveryToSession({ home, env }).catch(() => {});
       const st = ensured.status || (await fn.getServerStatus({ agyBin, env }));
+      if (!isAuthHealthy(st)) {
+        log(`heartbeat paused: agy server auth is "${st.auth}"`);
+        const alerted = await maybeAlertAuthIssue(`Auth: ${st.auth}`);
+        return { skipped: "auth", auth: st.auth, alerted };
+      }
+      if (st.auth) authAlertSent = false;
       if (isQueueBusy() || (st.activeTurns || 0) > 0) {
         log(`heartbeat skipped: active turn in progress (queue=${pendingTurns}, serverTurns=${st.activeTurns || 0})`);
         return { skipped: "busy" };
@@ -307,18 +361,27 @@ export function createAgyTelegramDaemon({
     return enqueueTurn("heartbeat", async () => {
       const startedAt = Date.now();
       const latestSession = await fn.readAgySession(home);
-      const res = await fn.runAgyPrintTurn({
-        agyBin,
-        agent,
-        model: latestSession.model || "",
-        conversationId: latestSession.conversationId || "",
-        prompt,
-        addDirs,
-        dangerouslySkipPermissions,
-        timeoutSec: turnTimeoutSec,
-        cwd,
-        env,
-      });
+      let res;
+      try {
+        res = await fn.runAgyPrintTurn({
+          agyBin,
+          agent,
+          model: latestSession.model || "",
+          conversationId: latestSession.conversationId || "",
+          prompt,
+          addDirs,
+          dangerouslySkipPermissions,
+          timeoutSec: turnTimeoutSec,
+          cwd,
+          env,
+        });
+      } catch (err) {
+        if (isAuthError(err)) {
+          await maybeAlertAuthIssue(err?.message || "auth error", { chatId });
+        }
+        throw err;
+      }
+      authAlertSent = false;
       lastHeartbeatAt = new Date().toISOString();
       await fn.updateAgySession(
         {
@@ -359,6 +422,12 @@ export function createAgyTelegramDaemon({
       log(
         `agy shared server ${ensured.started ? "started" : "ready"} (pid=${ensured.status?.pid || "?"}, addr=${ensured.status?.address || "?"})`,
       );
+      if (ensured.status && !isAuthHealthy(ensured.status)) {
+        log(`warning: agy shared server auth is "${ensured.status.auth}"`);
+        await maybeAlertAuthIssue(`Auth: ${ensured.status.auth}`);
+      } else if (ensured.status?.auth) {
+        authAlertSent = false;
+      }
     } catch (err) {
       log(`warning: could not ensure agy shared server on startup: ${err?.message ?? err}`);
     }

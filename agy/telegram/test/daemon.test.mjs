@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { writeLastOutbound } from "../../../mcp/telegram/lib/store.mjs";
 import { handleSlashCommand, parseSlashCommand } from "../commands.mjs";
-import { createAgyTelegramDaemon, parseAddDirs } from "../daemon.mjs";
+import { createAgyTelegramDaemon, isAuthError, isAuthHealthy, parseAddDirs } from "../daemon.mjs";
 import {
   parseModelsOutput,
   parseServerStatus,
@@ -225,6 +225,86 @@ test("daemon deduplicates fallback replies and skips heartbeat when busy", async
     assert.equal(turnCount, 2);
     assert.equal(sentMessages.length, 1);
     assert.match(sentMessages[0].text, /Custom tick 55m chat=99/);
+
+    await daemon.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("daemon sends a single deduplicated Telegram alert on auth expiry and resets when auth recovers", async () => {
+  assert.equal(isAuthError("You are not logged into Antigravity."), true);
+  assert.equal(isAuthError("network timeout"), false);
+  assert.equal(isAuthHealthy({ auth: "ok" }), true);
+  assert.equal(isAuthHealthy({ auth: "expired" }), false);
+
+  const dir = await mkdtemp(join(tmpdir(), "agy-auth-alert-"));
+  const home = join(dir, "tg-home");
+  const sent = [];
+  let currentAuth = "expired";
+  let turns = 0;
+
+  try {
+    await updateAgySession({ conversationId: "conv-1", chatId: "77" }, { home, env: { HOME: dir } });
+    const daemon = createAgyTelegramDaemon({
+      env: { HOME: dir, TELEGRAM_HOME: home, AGY_RELOGIN_HINT: "my-agent relogin" },
+      home,
+      agyBin: "/fake/agy",
+      heartbeatIntervalMin: 0,
+      log: () => {},
+      deps: {
+        loadToken: async () => "fake:token",
+        createTelegramApi: () => ({
+          sendMessage: async (p) => {
+            sent.push(p);
+            return { message_id: sent.length };
+          },
+        }),
+        createPoller: () => ({ start() {}, async stop() {}, status: () => ({ running: true, lockHeld: true }) }),
+        ensureServerRunning: async () => ({
+          started: false,
+          status: { running: true, status: "running", pid: 1, address: "http://127.0.0.1:1", auth: currentAuth, activeTurns: 0 },
+        }),
+        getServerStatus: async () => ({
+          running: true,
+          status: "running",
+          pid: 1,
+          address: "http://127.0.0.1:1",
+          auth: currentAuth,
+          activeTurns: 0,
+        }),
+        syncDiscoveryToSession: async () => null,
+        runAgyPrintTurn: async (opts) => {
+          turns++;
+          return { conversationId: opts.conversationId, status: "SUCCESS", response: "alive" };
+        },
+      },
+    });
+
+    await daemon.start();
+    // Startup sent 1 alert because auth was already "expired".
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].text, /my-agent relogin/);
+
+    // Subsequent heartbeat while still expired pauses without spamming.
+    const r1 = await daemon.runHeartbeatTick();
+    assert.equal(r1.skipped, "auth");
+    assert.equal(r1.alerted, false);
+    assert.equal(sent.length, 1);
+    assert.equal(turns, 0);
+
+    // Once auth recovers, heartbeat runs and resets alert latch.
+    currentAuth = "ok";
+    const r2 = await daemon.runHeartbeatTick();
+    assert.equal(r2.ok, true);
+    assert.equal(turns, 1);
+
+    // If auth expires again later, a fresh alert is emitted once.
+    currentAuth = "unauthenticated";
+    const r3 = await daemon.runHeartbeatTick();
+    assert.equal(r3.skipped, "auth");
+    assert.equal(r3.alerted, true);
+    assert.equal(sent.length, 3); // 1st alert + alive fallback + 2nd alert
 
     await daemon.stop();
   } finally {

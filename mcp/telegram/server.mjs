@@ -97,6 +97,15 @@ async function getApi({ required = true } = {}) {
     cachedToken = token;
     cachedApi = createTelegramApi({ token, baseUrl: apiBase });
     cachedBot = null;
+    if (poller) {
+      const oldPoller = poller;
+      poller = null;
+      await oldPoller.stop();
+    }
+    if (pollEnabled) {
+      poller = createPoller({ api: cachedApi, home, onMessage: onIncomingMessage });
+      poller.start();
+    }
   }
   return cachedApi;
 }
@@ -196,10 +205,6 @@ const tools = {
       const access = pruneExpiredPairings(await readAccess(home));
       const inbox = await readInbox(home, { limit: 1 });
       const api = await getApi({ required: false });
-      if (api && pollEnabled && !poller) {
-        poller = createPoller({ api, home, onMessage: onIncomingMessage });
-        poller.start();
-      }
       let bot = cachedBot;
       let botError = null;
       if (api && !bot) {
@@ -554,10 +559,7 @@ async function onIncomingMessage(entry) {
 
 async function maybeStartPoller() {
   if (!pollEnabled || poller) return;
-  const api = await getApi({ required: false });
-  if (!api) return;
-  poller = createPoller({ api, home, onMessage: onIncomingMessage });
-  poller.start();
+  await getApi({ required: false });
 }
 
 async function handle(msg) {

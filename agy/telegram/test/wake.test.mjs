@@ -57,6 +57,21 @@ test("session-hook records agy-session.json with mode 0600, records outbound not
   assert.equal(session.csrfToken, "secret-csrf-xyz");
   assert.equal((await stat(sessionPath)).mode & 0o777, 0o600);
 
+  // Subsequent hook run without LS/CSRF env vars (normal for AGY hooks) updates conversationId
+  // while preserving previously registered LS address and CSRF token.
+  const hookEnvWithoutCreds = {
+    TELEGRAM_HOME: tgHome,
+    ANTIGRAVITY_APP_DATA_DIR: appDataDir,
+    ANTIGRAVITY_LS_ADDRESS: "",
+    ANTIGRAVITY_CSRF_TOKEN: "",
+    TELEGRAM_AGY_DRAIN_NOTIFY: "1",
+  };
+  await runScript(HOOK_SCRIPT, JSON.stringify({ hookEventName: "PreInvocation", conversationId: "conv-456" }), hookEnvWithoutCreds);
+  const updated = JSON.parse(await readFile(sessionPath, "utf8"));
+  assert.equal(updated.conversationId, "conv-456");
+  assert.equal(updated.lsAddress, "127.0.0.1:54321");
+  assert.equal(updated.csrfToken, "secret-csrf-xyz");
+
   // PostToolUse captures call_mcp_tool telegram_send_photo (with stringified Arguments) and ignores errors.
   await handleHookEvent({
     hookEventName: "PostToolUse",

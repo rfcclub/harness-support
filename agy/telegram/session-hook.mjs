@@ -51,24 +51,36 @@ async function writeJsonAtomic(filePath, data, mode = 0o600) {
   }
 }
 
+async function readJsonSafe(filePath) {
+  try {
+    return JSON.parse(await readFile(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
 export async function recordAgySession(input = {}, env = process.env) {
   const conversationId = input.conversationId || input.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID || "";
   if (!conversationId) return null;
 
+  const sessionPath = join(telegramHome(env), "agy-session.json");
+  const prev = (await readJsonSafe(sessionPath)) || {};
   const dataDir = appDataDir(env);
   const candidateShim = join(dataDir, "bin", "agentapi");
   const session = {
     conversationId,
-    agentapiPath: existsSync(candidateShim) ? candidateShim : "",
-    agentapiExe: env.ANTIGRAVITY_AGENTAPI_EXE || "",
-    lsAddress: env.ANTIGRAVITY_LS_ADDRESS || "",
-    csrfToken: env.ANTIGRAVITY_CSRF_TOKEN || "",
+    agentapiPath: existsSync(candidateShim) ? candidateShim : prev.agentapiPath || "",
+    agentapiExe: env.ANTIGRAVITY_AGENTAPI_EXE || prev.agentapiExe || "",
+    // AGY injects LS address and CSRF token into tool shells, not hook processes;
+    // never overwrite previously registered credentials with empty strings.
+    lsAddress: env.ANTIGRAVITY_LS_ADDRESS || prev.lsAddress || "",
+    csrfToken: env.ANTIGRAVITY_CSRF_TOKEN || prev.csrfToken || "",
     appDataDir: dataDir,
     notifyQueueDir: join(dataDir, "notify-queue"),
     updatedAt: new Date().toISOString(),
   };
 
-  await writeJsonAtomic(join(telegramHome(env), "agy-session.json"), session, 0o600);
+  await writeJsonAtomic(sessionPath, session, 0o600);
   return session;
 }
 
@@ -208,14 +220,35 @@ function isMainModule() {
 }
 
 if (isMainModule()) {
-  readStdin()
-    .then(async (raw) => {
-      const input = raw.trim() ? JSON.parse(raw) : {};
-      const out = await handleHookEvent(input, process.env);
-      process.stdout.write(JSON.stringify(out || {}) + "\n");
-    })
-    .catch((err) => {
-      process.stderr.write(`[agy-telegram-hook] ${err?.message ?? err}\n`);
-      process.stdout.write("{}\n");
-    });
+  if (process.argv.includes("--register")) {
+    recordAgySession({}, process.env)
+      .then((session) => {
+        if (!session) {
+          process.stderr.write("[agy-telegram-hook] ANTIGRAVITY_CONVERSATION_ID is not set (run inside an agy session)\n");
+          process.exit(64);
+        }
+        process.stdout.write(JSON.stringify({
+          ok: true,
+          conversationId: session.conversationId,
+          agentapiPath: session.agentapiPath,
+          hasLsAddress: Boolean(session.lsAddress),
+          hasCsrfToken: Boolean(session.csrfToken),
+        }) + "\n");
+      })
+      .catch((err) => {
+        process.stderr.write(`[agy-telegram-hook] ${err?.message ?? err}\n`);
+        process.exit(1);
+      });
+  } else {
+    readStdin()
+      .then(async (raw) => {
+        const input = raw.trim() ? JSON.parse(raw) : {};
+        const out = await handleHookEvent(input, process.env);
+        process.stdout.write(JSON.stringify(out || {}) + "\n");
+      })
+      .catch((err) => {
+        process.stderr.write(`[agy-telegram-hook] ${err?.message ?? err}\n`);
+        process.stdout.write("{}\n");
+      });
+  }
 }

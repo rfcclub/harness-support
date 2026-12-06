@@ -75,7 +75,12 @@ Wakes a running Antigravity CLI (`agy`) session when approved Telegram messages 
    }
    ```
 
-4. Restart `agy`, DM your bot on Telegram to receive a 6-character pairing code, and approve it in your terminal with `telegram_pair_approve`.
+4. Restart `agy`, run the one-shot registration command once inside the session (since AGY only exposes `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` to agent tool shells, not hooks):
+   ```sh
+   TELEGRAM_HOME=<path-to-telegram-home> node <repo>/agy/telegram/session-hook.mjs --register
+   ```
+   Subsequent `SessionStart` and `PreInvocation` hooks keep `conversationId` updated while preserving those LS credentials for the lifetime of the `agy` server.
+5. DM your bot on Telegram to receive a 6-character pairing code, and approve it in your terminal with `telegram_pair_approve`.
 
 ## Test
 

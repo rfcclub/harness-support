@@ -154,7 +154,11 @@ test("wake.mjs queues inline preview and invokes agentapi with session env, reda
   assert.equal(res.code, 0, res.stderr);
 
   const captured = JSON.parse(await readFile(capturedPath, "utf8"));
-  assert.deepEqual(captured.argv, ["send-message", "--title=Telegram", "conv-999", payload.text]);
+  assert.equal(captured.argv[0], "send-message");
+  assert.equal(captured.argv[1], "--title=Telegram");
+  assert.equal(captured.argv[2], "conv-999");
+  assert.ok(captured.argv[3].startsWith(payload.text));
+  assert.match(captured.argv[3], /`telegram · @operator: \[document: spec\.pdf\] check this file`/);
   assert.equal(captured.ls, "127.0.0.1:44444");
   assert.equal(captured.csrf, "top-secret-csrf-token");
   assert.equal(captured.conv, "conv-999");

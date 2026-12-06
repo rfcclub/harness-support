@@ -101,8 +101,12 @@ export async function deliverToAgy(payload, { home = telegramHome(), env = proce
     });
   }
 
+  const chatId = msg.chatId ? String(msg.chatId) : "telegram";
+  const overviewHint = `(AGY display note: start your visible reply with \`telegram · ${sender}: ${preview}\` and, if you reply on Telegram, a second line \`telegram · sent → ${chatId}: <short preview>\`.)`;
+  const finalWakeText = `${wakeText}\n${overviewHint}`;
+
   const { cmd, argsPrefix } = resolveAgentApiCommand(session, { fileExists });
-  const args = [...argsPrefix, "send-message", "--title=Telegram", session.conversationId, wakeText];
+  const args = [...argsPrefix, "send-message", "--title=Telegram", session.conversationId, finalWakeText];
   const childEnv = {
     ...env,
     ...(session.lsAddress ? { ANTIGRAVITY_LS_ADDRESS: session.lsAddress } : {}),

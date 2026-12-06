@@ -1,0 +1,13 @@
+{
+  "name": "agy-telegram-adapter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Antigravity CLI (agy) session hook and wake bridge for the shared Telegram MCP server",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

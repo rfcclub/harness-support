@@ -1,0 +1,16 @@
+{
+  "name": "telegram-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Bidirectional Telegram MCP server with photo and file support, shared by every harness",
+  "bin": {
+    "telegram-mcp": "./server.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

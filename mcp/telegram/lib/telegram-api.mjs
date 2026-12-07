@@ -270,6 +270,12 @@ export function createTelegramApi({
       ),
     sendChatAction: ({ chat_id, action = "typing", message_thread_id }, opts) =>
       call("sendChatAction", { chat_id, action, message_thread_id }, opts),
+    setMyCommands: ({ commands, scope, language_code }, opts) =>
+      call("setMyCommands", { commands, scope, language_code }, opts),
+    deleteMyCommands: ({ scope, language_code } = {}, opts) =>
+      call("deleteMyCommands", { scope, language_code }, opts),
+    setChatMenuButton: ({ chat_id, menu_button }, opts) =>
+      call("setChatMenuButton", { chat_id, menu_button }, opts),
     sendMedia: ({ kind, chat_id, file, remoteMedia, caption, parse_mode, reply_to_message_id, message_thread_id, has_spoiler, disable_notification }, opts) => {
       const mapping = MEDIA_METHOD_MAP[kind];
       if (!mapping) throw new Error(`unsupported media kind: ${kind}`);

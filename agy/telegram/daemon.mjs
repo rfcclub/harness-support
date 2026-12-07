@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 import { createPoller, formatWakeText } from "../../mcp/telegram/lib/poller.mjs";
 import { loadToken, readAccess, readLastOutbound } from "../../mcp/telegram/lib/store.mjs";
 import { createTelegramApi, splitText, TELEGRAM_MAX_TEXT } from "../../mcp/telegram/lib/telegram-api.mjs";
-import { handleSlashCommand, parseSlashCommand } from "./commands.mjs";
+import { handleSlashCommand, parseSlashCommand, TELEGRAM_BOT_COMMANDS } from "./commands.mjs";
 import {
   ensureServerRunning,
   getServerStatus,
@@ -415,6 +415,18 @@ export function createAgyTelegramDaemon({
       throw new Error(`Telegram bot token is not configured in ${home}/.env or TELEGRAM_BOT_TOKEN`);
     }
     api = fn.createTelegramApi({ token, baseUrl: apiBase });
+
+    if (typeof api.setMyCommands === "function") {
+      try {
+        await api.setMyCommands({ commands: TELEGRAM_BOT_COMMANDS });
+        if (typeof api.setChatMenuButton === "function") {
+          await api.setChatMenuButton({ menu_button: { type: "commands" } }).catch(() => {});
+        }
+        log(`registered ${TELEGRAM_BOT_COMMANDS.length} Telegram bot commands`);
+      } catch (err) {
+        log(`warning: could not register Telegram bot commands: ${err?.message ?? err}`);
+      }
+    }
 
     try {
       const ensured = await fn.ensureServerRunning({ agyBin, env });

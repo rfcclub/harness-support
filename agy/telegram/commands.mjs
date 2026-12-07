@@ -16,6 +16,16 @@ import {
 
 const SUPPORTED_COMMANDS = new Set(["model", "new", "compact", "restart", "status", "help"]);
 
+// Registered with Telegram Bot API setMyCommands for native "/" autocomplete.
+export const TELEGRAM_BOT_COMMANDS = [
+  { command: "model", description: "List models or switch model (/model <id|default>)" },
+  { command: "new", description: "Start a fresh conversation (/new [prompt])" },
+  { command: "compact", description: "Compact current session into a fresh one" },
+  { command: "restart", description: "Restart the agy shared server" },
+  { command: "status", description: "Show server, conversation, model, and heartbeat status" },
+  { command: "help", description: "Show available commands" },
+];
+
 export function parseSlashCommand(text) {
   const trimmed = String(text ?? "").trim();
   if (!trimmed.startsWith("/")) return null;

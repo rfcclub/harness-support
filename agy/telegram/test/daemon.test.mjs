@@ -162,7 +162,12 @@ test("daemon deduplicates fallback replies and skips heartbeat when busy", async
     await updateAgySession({ conversationId: "conv-active", chatId: "99", model: "gemini-4-neon-high" }, { home, env: { HOME: dir } });
     await writeFile(join(home, "heartbeat-prompt.txt"), "Custom tick {{INTERVAL_MIN}}m chat={{CHAT_ID}}", "utf8");
 
+    let registeredCommands = null;
     const fakeApi = {
+      setMyCommands: async ({ commands }) => {
+        registeredCommands = commands;
+        return true;
+      },
       sendMessage: async (params) => {
         sentMessages.push(params);
         return { message_id: sentMessages.length };
@@ -197,6 +202,11 @@ test("daemon deduplicates fallback replies and skips heartbeat when busy", async
     });
 
     await daemon.start();
+    assert.ok(Array.isArray(registeredCommands));
+    assert.deepEqual(
+      registeredCommands.map((c) => c.command),
+      ["model", "new", "compact", "restart", "status", "help"],
+    );
 
     // 1. Incoming chat message where agent replies via MCP -> no duplicate fallback.
     await daemon.onIncomingMessage({

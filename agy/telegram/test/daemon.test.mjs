@@ -5,7 +5,13 @@ import { join } from "node:path";
 import test from "node:test";
 import { writeLastOutbound } from "../../../mcp/telegram/lib/store.mjs";
 import { handleSlashCommand, parseSlashCommand } from "../commands.mjs";
-import { createAgyTelegramDaemon, isAuthError, isAuthHealthy, parseAddDirs } from "../daemon.mjs";
+import {
+  createAgyTelegramDaemon,
+  isAuthError,
+  isAuthHealthy,
+  parseAddDirs,
+  parseInteractiveTuiPsOutput,
+} from "../daemon.mjs";
 import {
   parseModelsOutput,
   parseServerStatus,
@@ -315,6 +321,128 @@ test("daemon sends a single deduplicated Telegram alert on auth expiry and reset
     assert.equal(r3.skipped, "auth");
     assert.equal(r3.alerted, true);
     assert.equal(sent.length, 3); // 1st alert + alive fallback + 2nd alert
+
+    await daemon.stop();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseInteractiveTuiPsOutput distinguishes live TUI from headless server and print turns", () => {
+  const sample = [
+    "  101 ??       /Users/tester/.local/bin/agy server run",
+    "  102 ??       /Users/tester/.local/bin/agy --agent helper --output-format json -p hi",
+    "  103 ttys002  /Users/tester/.local/bin/agy --agent other --continue",
+    "  104 ttys003  /Users/tester/.local/bin/agy --agent helper --continue",
+  ].join("\n");
+  assert.equal(parseInteractiveTuiPsOutput(sample, { agent: "helper" }), true);
+  assert.equal(parseInteractiveTuiPsOutput(sample, { agent: "missing" }), false);
+
+  const headlessOnly = [
+    "  101 ??       /Users/tester/.local/bin/agy server run",
+    "  102 ??       /Users/tester/.local/bin/agy --agent helper -p ping",
+    "  103 ttys001  /Users/tester/.local/bin/agy models",
+  ].join("\n");
+  assert.equal(parseInteractiveTuiPsOutput(headlessOnly, { agent: "helper" }), false);
+});
+
+test("daemon routes normal chat to live TUI when attached and falls back to print turn on failure", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "agy-tui-wake-test-"));
+  const home = join(dir, "tg-home");
+  const woke = [];
+  const printed = [];
+  const sent = [];
+  let tuiAttached = true;
+  let wakeShouldFail = false;
+
+  try {
+    await updateAgySession({ conversationId: "conv-live", chatId: "77" }, { home, env: { HOME: dir } });
+    const daemon = createAgyTelegramDaemon({
+      env: { HOME: dir, TELEGRAM_HOME: home },
+      home,
+      agyBin: "/fake/agy",
+      agent: "helper",
+      heartbeatIntervalMin: 0,
+      log: () => {},
+      deps: {
+        loadToken: async () => "fake:token",
+        createTelegramApi: () => ({
+          sendMessage: async (p) => {
+            sent.push(p);
+            return { message_id: sent.length };
+          },
+        }),
+        createPoller: () => ({ start() {}, async stop() {}, status: () => ({ running: true, lockHeld: true }) }),
+        ensureServerRunning: async () => ({
+          started: false,
+          status: { running: true, status: "running", pid: 1, address: "http://127.0.0.1:1", auth: "ok", activeTurns: 0 },
+        }),
+        getServerStatus: async () => ({
+          running: true,
+          status: "running",
+          pid: 1,
+          address: "http://127.0.0.1:1",
+          auth: "ok",
+          activeTurns: 0,
+        }),
+        syncDiscoveryToSession: async () => null,
+        detectInteractiveTui: async () => tuiAttached,
+        deliverToAgy: async (payload) => {
+          if (wakeShouldFail) throw new Error("agentapi unavailable");
+          woke.push(payload);
+          return { conversationId: "conv-live" };
+        },
+        runAgyPrintTurn: async (opts) => {
+          printed.push(opts);
+          return { conversationId: opts.conversationId, status: "SUCCESS", response: "headless reply" };
+        },
+      },
+    });
+
+    await daemon.start();
+
+    // 1. Live TUI attached -> wakes TUI, does not spawn headless print turn.
+    await daemon.onIncomingMessage({
+      messageId: 10,
+      chatId: "77",
+      chatType: "private",
+      from: { id: "77", firstName: "Operator" },
+      text: "hello console",
+      attachments: [],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(woke.length, 1);
+    assert.equal(printed.length, 0);
+
+    // 2. Wake fails -> falls back to headless print turn.
+    wakeShouldFail = true;
+    await daemon.onIncomingMessage({
+      messageId: 11,
+      chatId: "77",
+      chatType: "private",
+      from: { id: "77", firstName: "Operator" },
+      text: "fallback check",
+      attachments: [],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(printed.length, 1);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].text, "headless reply");
+
+    // 3. No TUI attached -> goes straight to headless print turn.
+    wakeShouldFail = false;
+    tuiAttached = false;
+    await daemon.onIncomingMessage({
+      messageId: 12,
+      chatId: "77",
+      chatType: "private",
+      from: { id: "77", firstName: "Operator" },
+      text: "headless check",
+      attachments: [],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(woke.length, 1);
+    assert.equal(printed.length, 2);
 
     await daemon.stop();
   } finally {

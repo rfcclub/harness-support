@@ -14,6 +14,7 @@
 //    alive, resume pending work, and send a concise progress report to Telegram.
 //
 // Zero dependencies; Node 20+.
+import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -21,7 +22,7 @@ import { fileURLToPath } from "node:url";
 import { createPoller, formatWakeText } from "../../mcp/telegram/lib/poller.mjs";
 import { loadToken, readAccess, readLastOutbound } from "../../mcp/telegram/lib/store.mjs";
 import { createTelegramApi, splitText, TELEGRAM_MAX_TEXT } from "../../mcp/telegram/lib/telegram-api.mjs";
-import { handleSlashCommand, parseSlashCommand, TELEGRAM_BOT_COMMANDS } from "./commands.mjs";
+import { handleSlashCommand, parseSlashCommand, prewarmModelsCache, TELEGRAM_BOT_COMMANDS } from "./commands.mjs";
 import {
   ensureServerRunning,
   getServerStatus,
@@ -32,7 +33,39 @@ import {
   telegramHome,
   updateAgySession,
 } from "./server-client.mjs";
-import { buildNoticePreview, enqueueInlineNotice, formatSender } from "./wake.mjs";
+import { buildNoticePreview, deliverToAgy, enqueueInlineNotice, formatSender } from "./wake.mjs";
+
+export function parseInteractiveTuiPsOutput(psOutput, { agent = "" } = {}) {
+  const targetAgent = String(agent || "").trim();
+  const nonInteractiveRe = /(?:^|\s)(?:server|agentapi|models|conversations|acp)(?:\s|$)|(?:^|\s)(?:-p|--print|--output-format)(?:\s|=|$)/;
+  for (const rawLine of String(psOutput || "").split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = /^\d+\s+(\S+)\s+([\s\S]+)$/.exec(line);
+    if (!match) continue;
+    const tty = match[1];
+    const args = match[2];
+    if (!tty || tty === "??" || tty === "?" || tty === "-") continue;
+    if (!/(?:^|\/|\s)agy(?:\s|$)/.test(args)) continue;
+    if (nonInteractiveRe.test(args)) continue;
+    if (targetAgent) {
+      const escaped = targetAgent.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const agentRe = new RegExp(`(?:^|\\s)--agent(?:=|\\s+)${escaped}(?:\\s|$)`);
+      if (!agentRe.test(args)) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+export function detectInteractiveTui({ agent = "", exec = execFile } = {}) {
+  return new Promise((resolve) => {
+    exec("ps", ["-eww", "-o", "pid=,tty=,args="], { timeout: 3_000, maxBuffer: 4 << 20 }, (err, stdout) => {
+      if (err) return resolve(false);
+      resolve(parseInteractiveTuiPsOutput(stdout, { agent }));
+    });
+  });
+}
 
 export function parseAddDirs(raw) {
   const value = String(raw || "").trim();
@@ -117,6 +150,7 @@ export function createAgyTelegramDaemon({
     ? Math.max(0, Number(env.AGY_HEARTBEAT_INTERVAL_MIN) || 0)
     : 55,
   reloginHint = env.AGY_RELOGIN_HINT || "agy acp --login",
+  chatDelivery = String(env.AGY_CHAT_DELIVERY || "auto").trim().toLowerCase(),
   apiBase = env.TELEGRAM_API_BASE || "https://api.telegram.org",
   log = (msg) => process.stderr.write(`[agy-telegram-daemon] ${new Date().toISOString()} ${msg}\n`),
   deps = {},
@@ -133,6 +167,8 @@ export function createAgyTelegramDaemon({
     updateAgySession: deps.updateAgySession || updateAgySession,
     syncDiscoveryToSession: deps.syncDiscoveryToSession || syncDiscoveryToSession,
     runAgyPrintTurn: deps.runAgyPrintTurn || runAgyPrintTurn,
+    deliverToAgy: deps.deliverToAgy || deliverToAgy,
+    detectInteractiveTui: deps.detectInteractiveTui || detectInteractiveTui,
     handleSlashCommand: deps.handleSlashCommand || handleSlashCommand,
   };
 
@@ -217,6 +253,27 @@ export function createAgyTelegramDaemon({
 
     const sender = formatSender(entry.from);
     const preview = buildNoticePreview(entry);
+    const baseWake = formatWakeText(entry);
+
+    // When an interactive TUI is attached (and no /model override requires print
+    // mode), deliver directly into the live TUI console via agentapi send-message
+    // instead of spawning a concurrent headless `agy -p` turn.
+    const wantsWake =
+      Boolean(session.conversationId) &&
+      !session.model &&
+      (chatDelivery === "wake" ||
+        (chatDelivery !== "print" && (await fn.detectInteractiveTui({ agent }))));
+
+    if (wantsWake) {
+      try {
+        await fn.deliverToAgy({ text: baseWake, message: entry }, { home, env });
+        log(`routed message ${entry.messageId || "?"} to live TUI (conversation=${session.conversationId})`);
+        return { conversationId: session.conversationId, deliveredVia: "wake" };
+      } catch (err) {
+        log(`live TUI wake failed (${err?.message ?? err}); falling back to headless print turn`);
+      }
+    }
+
     if (session.notifyQueueDir && session.conversationId) {
       await enqueueInlineNotice(session.notifyQueueDir, session.conversationId, {
         ts: Date.now(),
@@ -226,7 +283,6 @@ export function createAgyTelegramDaemon({
       }).catch(() => {});
     }
 
-    const baseWake = formatWakeText(entry);
     const overviewHint = `(AGY display note: start your visible reply with \`telegram · ${sender}: ${preview}\` and, if you reply on Telegram, a second line \`telegram · sent → ${chatId}: <short preview>\`.)`;
     const prompt = `${baseWake}\n${overviewHint}`;
 
@@ -279,14 +335,16 @@ export function createAgyTelegramDaemon({
         deps,
       };
       const execCmd = async () => {
+        const startedAt = Date.now();
         try {
           await fn.handleSlashCommand(cmd, ctx);
+          log(`handled /${cmd.name} in ${Date.now() - startedAt}ms`);
           if (cmd.name === "restart" || cmd.name === "status") {
             const st = await fn.getServerStatus({ agyBin, env }).catch(() => null);
             if (st && isAuthHealthy(st) && st.auth) authAlertSent = false;
           }
         } catch (err) {
-          log(`command /${cmd.name} error: ${err?.message ?? err}`);
+          log(`command /${cmd.name} error (${Date.now() - startedAt}ms): ${err?.message ?? err}`);
           await sendTelegramReply(chatId, `/${cmd.name} failed: ${err?.message ?? err}`, entry.messageId).catch(() => {});
         }
       };
@@ -446,6 +504,9 @@ export function createAgyTelegramDaemon({
 
     poller = fn.createPoller({ api, home, onMessage: onIncomingMessage, log });
     poller.start();
+    if (!deps.handleSlashCommand && !deps.ensureServerRunning && !deps.createPoller && agyBin) {
+      void prewarmModelsCache({ agyBin, env }).catch(() => {});
+    }
     scheduleHeartbeat();
     // Keep the Node event loop alive while poller waits on unref'd lock-retry timers.
     if (!heartbeatTimer) {
@@ -468,6 +529,7 @@ export function createAgyTelegramDaemon({
       await poller.stop();
       poller = null;
     }
+    api?.close?.();
   }
 
   return {

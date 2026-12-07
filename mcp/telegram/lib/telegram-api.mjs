@@ -1,6 +1,10 @@
-// Thin Telegram Bot API client over Node 20+ native fetch, FormData, and Blob.
+// Thin Telegram Bot API client over Node 20+ native http/https, FormData, and Blob.
 // Zero dependencies. Always redacts the bot token from thrown error messages.
+// Uses separate HTTP(S) agents for long-poll getUpdates vs outbound API calls so
+// sendMessage / sendMedia never stall behind an in-flight getUpdates request.
 import dns from "node:dns";
+import http from "node:http";
+import https from "node:https";
 import { redactToken } from "./store.mjs";
 
 // Avoid slow IPv6 connect fallbacks on networks without IPv6 routing.
@@ -94,11 +98,97 @@ function combineSignals(signal, timeoutMs) {
 export function createTelegramApi({
   token,
   baseUrl = "https://api.telegram.org",
-  fetchImpl = globalThis.fetch,
+  fetchImpl,
   defaultTimeoutMs = 45_000,
 }) {
   if (!token) throw new Error("Telegram bot token is required");
   const normalizedBase = baseUrl.replace(/\/+$/, "");
+
+  const useCustomFetch = typeof fetchImpl === "function";
+  const httpApiAgent = useCustomFetch ? null : new http.Agent({ keepAlive: true, maxSockets: 16, autoSelectFamily: false });
+  const httpsApiAgent = useCustomFetch ? null : new https.Agent({ keepAlive: true, maxSockets: 16, autoSelectFamily: false });
+  const httpPollAgent = useCustomFetch ? null : new http.Agent({ keepAlive: false, maxSockets: 2, autoSelectFamily: false });
+  const httpsPollAgent = useCustomFetch ? null : new https.Agent({ keepAlive: false, maxSockets: 2, autoSelectFamily: false });
+
+  function pickAgent(protocol, pool) {
+    if (pool === "poll") return protocol === "http:" ? httpPollAgent : httpsPollAgent;
+    return protocol === "http:" ? httpApiAgent : httpsApiAgent;
+  }
+
+  function nodeRequest(urlStr, { method = "GET", headers = {}, body = null, signal, pool = "api", maxBytes = 0 } = {}) {
+    const parsedUrl = new URL(urlStr);
+    const mod = parsedUrl.protocol === "http:" ? http : https;
+    const agent = pickAgent(parsedUrl.protocol, pool);
+    const reqHeaders = { ...headers };
+    let bodyBuf = null;
+    if (body !== null && body !== undefined) {
+      bodyBuf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), "utf8");
+      if (!Object.keys(reqHeaders).some((k) => k.toLowerCase() === "content-length")) {
+        reqHeaders["Content-Length"] = String(bodyBuf.byteLength);
+      }
+    }
+
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        return reject(signal.reason || new Error("request aborted"));
+      }
+      let settled = false;
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        if (signal) signal.removeEventListener("abort", onAbort);
+        fn(val);
+      };
+
+      const req = mod.request(
+        parsedUrl,
+        { method, headers: reqHeaders, agent },
+        (res) => {
+          const status = res.statusCode || 0;
+          const ok = status >= 200 && status < 300;
+          const contentType = String(res.headers["content-type"] || "application/octet-stream");
+          const headerLen = Number(res.headers["content-length"] || 0);
+          if (maxBytes > 0 && headerLen > maxBytes) {
+            res.destroy();
+            return done(reject, new TelegramApiError(`file size ${headerLen} exceeds download limit ${maxBytes}`));
+          }
+          const chunks = [];
+          let total = 0;
+          res.on("data", (chunk) => {
+            total += chunk.byteLength;
+            if (maxBytes > 0 && total > maxBytes) {
+              res.destroy();
+              done(reject, new TelegramApiError(`file stream exceeds download limit ${maxBytes}`));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on("end", () => {
+            const buffer = Buffer.concat(chunks, total);
+            done(resolve, {
+              ok,
+              status,
+              contentType,
+              buffer,
+              text: async () => buffer.toString("utf8"),
+            });
+          });
+          res.on("error", (err) => done(reject, err));
+        },
+      );
+
+      const onAbort = () => {
+        const reason = signal?.reason || new Error("request aborted");
+        req.destroy(reason);
+        done(reject, reason);
+      };
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+
+      req.on("error", (err) => done(reject, err));
+      if (bodyBuf) req.write(bodyBuf);
+      req.end();
+    });
+  }
 
   async function parseTelegramResponse(res, method) {
     const raw = await res.text();
@@ -120,20 +210,29 @@ export function createTelegramApi({
     return parsed.result;
   }
 
-  async function call(method, params = {}, { signal, timeoutMs = defaultTimeoutMs, headers: extraHeaders } = {}) {
+  async function call(method, params = {}, { signal, timeoutMs = defaultTimeoutMs, headers: extraHeaders, pool = "api" } = {}) {
     const url = `${normalizedBase}/bot${token}/${method}`;
     const body = {};
     for (const [k, v] of Object.entries(params)) {
       if (v !== undefined && v !== null) body[k] = v;
     }
+    const payload = JSON.stringify(body);
     const req = combineSignals(signal, timeoutMs);
     try {
-      const res = await fetchImpl(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...(extraHeaders || {}) },
-        body: JSON.stringify(body),
-        signal: req.signal,
-      });
+      const res = useCustomFetch
+        ? await fetchImpl(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...(extraHeaders || {}) },
+            body: payload,
+            signal: req.signal,
+          })
+        : await nodeRequest(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...(extraHeaders || {}) },
+            body: payload,
+            signal: req.signal,
+            pool,
+          });
       return await parseTelegramResponse(res, method);
     } catch (err) {
       if (err instanceof TelegramApiError) throw err;
@@ -159,11 +258,25 @@ export function createTelegramApi({
     }
     const req = combineSignals(signal, timeoutMs);
     try {
-      const res = await fetchImpl(url, {
-        method: "POST",
-        body: form,
-        signal: req.signal,
-      });
+      let res;
+      if (useCustomFetch) {
+        res = await fetchImpl(url, {
+          method: "POST",
+          body: form,
+          signal: req.signal,
+        });
+      } else {
+        const serialized = new Response(form);
+        const contentType = serialized.headers.get("content-type") || "multipart/form-data";
+        const bodyBuf = Buffer.from(await serialized.arrayBuffer());
+        res = await nodeRequest(url, {
+          method: "POST",
+          headers: { "Content-Type": contentType },
+          body: bodyBuf,
+          signal: req.signal,
+          pool: "api",
+        });
+      }
       return await parseTelegramResponse(res, method);
     } catch (err) {
       if (err instanceof TelegramApiError) throw err;
@@ -184,6 +297,18 @@ export function createTelegramApi({
     const url = `${normalizedBase}/file/bot${token}/${encodedPath}`;
     const req = combineSignals(signal, timeoutMs);
     try {
+      if (!useCustomFetch) {
+        const res = await nodeRequest(url, {
+          method: "GET",
+          signal: req.signal,
+          pool: "api",
+          maxBytes,
+        });
+        if (!res.ok) {
+          throw new TelegramApiError(`Telegram file download failed (HTTP ${res.status})`, { status: res.status });
+        }
+        return { buffer: res.buffer, contentType: res.contentType, sizeBytes: res.buffer.byteLength };
+      }
       const res = await fetchImpl(url, { method: "GET", signal: req.signal });
       if (!res.ok) {
         throw new TelegramApiError(`Telegram file download failed (HTTP ${res.status})`, { status: res.status });
@@ -247,9 +372,9 @@ export function createTelegramApi({
         },
         {
           ...opts,
-          // Keep long-poll off the shared keep-alive socket pool so outbound
-          // sendMessage / sendMedia calls never stall behind getUpdates.
-          headers: { Connection: "close", ...(opts.headers || {}) },
+          // Dedicated non-keep-alive agent for long-poll so outbound sendMessage
+          // / sendMedia calls never queue behind an active getUpdates socket.
+          pool: "poll",
           timeoutMs: opts.timeoutMs ?? (timeout + 15) * 1000,
         },
       ),
@@ -306,6 +431,12 @@ export function createTelegramApi({
         return callMultipart(mapping.method, fields, { [mapping.field]: file }, opts);
       }
       return call(mapping.method, { ...fields, [mapping.field]: remoteMedia }, opts);
+    },
+    close: () => {
+      httpApiAgent?.destroy();
+      httpsApiAgent?.destroy();
+      httpPollAgent?.destroy();
+      httpsPollAgent?.destroy();
     },
   };
 }

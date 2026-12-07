@@ -97,5 +97,55 @@ test("createTelegramApi handles JSON calls, multipart uploads, downloads, limits
 
     await assert.rejects(() => api.downloadFile("../etc/passwd"), /invalid Telegram file_path/);
     await assert.rejects(() => api.downloadFile("docs/huge.bin", { maxBytes: 512 }), /exceeds download limit/);
+    api.close();
+  });
+});
+
+test("createTelegramApi does not stall sendMessage behind an in-flight getUpdates long-poll", async () => {
+  let releasePoll = null;
+  let pollStarted = null;
+  const pollStartedPromise = new Promise((resolve) => {
+    pollStarted = resolve;
+  });
+
+  await withMockServer(async (req, res) => {
+    for await (const _ of req) {
+      // drain
+    }
+    if (req.url === `/bot${TEST_TOKEN}/getUpdates`) {
+      pollStarted();
+      await new Promise((resolve) => {
+        releasePoll = resolve;
+      });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, result: [] }));
+      return;
+    }
+    if (req.url === `/bot${TEST_TOKEN}/sendMessage`) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, result: { message_id: 99 } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  }, async (baseUrl) => {
+    const api = createTelegramApi({ token: TEST_TOKEN, baseUrl });
+    try {
+      const pollPromise = api.getUpdates({ offset: 1, timeout: 10 });
+      await pollStartedPromise;
+
+      const t0 = Date.now();
+      const sent = await api.sendMessage({ chat_id: "100", text: "fast" });
+      const elapsed = Date.now() - t0;
+      assert.equal(sent.message_id, 99);
+      assert.ok(elapsed < 1000, `sendMessage stalled behind getUpdates (${elapsed}ms)`);
+
+      releasePoll();
+      const updates = await pollPromise;
+      assert.deepEqual(updates, []);
+    } finally {
+      releasePoll?.();
+      api.close();
+    }
   });
 });

@@ -17,6 +17,29 @@ import {
 const SUPPORTED_COMMANDS = new Set(["model", "new", "compact", "restart", "status", "help"]);
 const MODELS_CACHE_TTL_MS = 5 * 60_000;
 let modelsCache = { at: 0, agyBin: "", models: null };
+let modelsInFlight = null;
+
+export async function prewarmModelsCache({ agyBin, env = process.env } = {}) {
+  const key = agyBin || "";
+  if (modelsCache.models && modelsCache.agyBin === key && Date.now() - modelsCache.at < MODELS_CACHE_TTL_MS) {
+    return modelsCache.models;
+  }
+  if (modelsInFlight && modelsInFlight.agyBin === key) {
+    return modelsInFlight.promise;
+  }
+  const promise = listAgyModels({ agyBin, env })
+    .then((models) => {
+      if (models.length > 0) {
+        modelsCache = { at: Date.now(), agyBin: key, models };
+      }
+      return models;
+    })
+    .finally(() => {
+      if (modelsInFlight?.promise === promise) modelsInFlight = null;
+    });
+  modelsInFlight = { agyBin: key, promise };
+  return promise;
+}
 
 // Registered with Telegram Bot API setMyCommands for native "/" autocomplete.
 export const TELEGRAM_BOT_COMMANDS = [
@@ -155,14 +178,10 @@ export async function handleSlashCommand(
   if (cmd.name === "model") {
     const session = await fn.readAgySession(home);
     let models;
-    const useCache = !deps.listAgyModels && modelsCache.models && modelsCache.agyBin === (agyBin || "") && Date.now() - modelsCache.at < MODELS_CACHE_TTL_MS;
-    if (useCache) {
-      models = modelsCache.models;
+    if (!deps.listAgyModels) {
+      models = await prewarmModelsCache({ agyBin, env });
     } else {
       models = await fn.listAgyModels({ agyBin, env });
-      if (!deps.listAgyModels && models.length > 0) {
-        modelsCache = { at: Date.now(), agyBin: agyBin || "", models };
-      }
     }
     if (!cmd.args) {
       return send(formatModelsList(models, session.model || ""));

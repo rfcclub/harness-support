@@ -15,6 +15,8 @@ import {
 } from "./server-client.mjs";
 
 const SUPPORTED_COMMANDS = new Set(["model", "new", "compact", "restart", "status", "help"]);
+const MODELS_CACHE_TTL_MS = 5 * 60_000;
+let modelsCache = { at: 0, agyBin: "", models: null };
 
 // Registered with Telegram Bot API setMyCommands for native "/" autocomplete.
 export const TELEGRAM_BOT_COMMANDS = [
@@ -152,7 +154,16 @@ export async function handleSlashCommand(
 
   if (cmd.name === "model") {
     const session = await fn.readAgySession(home);
-    const models = await fn.listAgyModels({ agyBin, env });
+    let models;
+    const useCache = !deps.listAgyModels && modelsCache.models && modelsCache.agyBin === (agyBin || "") && Date.now() - modelsCache.at < MODELS_CACHE_TTL_MS;
+    if (useCache) {
+      models = modelsCache.models;
+    } else {
+      models = await fn.listAgyModels({ agyBin, env });
+      if (!deps.listAgyModels && models.length > 0) {
+        modelsCache = { at: Date.now(), agyBin: agyBin || "", models };
+      }
+    }
     if (!cmd.args) {
       return send(formatModelsList(models, session.model || ""));
     }

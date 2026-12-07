@@ -1,6 +1,14 @@
 // Thin Telegram Bot API client over Node 20+ native fetch, FormData, and Blob.
 // Zero dependencies. Always redacts the bot token from thrown error messages.
+import dns from "node:dns";
 import { redactToken } from "./store.mjs";
+
+// Avoid slow IPv6 connect fallbacks on networks without IPv6 routing.
+try {
+  dns.setDefaultResultOrder("ipv4first");
+} catch {
+  // Ignore if unsupported by runtime.
+}
 
 export const TELEGRAM_MAX_TEXT = 4096;
 export const TELEGRAM_MAX_CAPTION = 1024;
@@ -112,7 +120,7 @@ export function createTelegramApi({
     return parsed.result;
   }
 
-  async function call(method, params = {}, { signal, timeoutMs = defaultTimeoutMs } = {}) {
+  async function call(method, params = {}, { signal, timeoutMs = defaultTimeoutMs, headers: extraHeaders } = {}) {
     const url = `${normalizedBase}/bot${token}/${method}`;
     const body = {};
     for (const [k, v] of Object.entries(params)) {
@@ -122,7 +130,7 @@ export function createTelegramApi({
     try {
       const res = await fetchImpl(url, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...(extraHeaders || {}) },
         body: JSON.stringify(body),
         signal: req.signal,
       });
@@ -237,7 +245,13 @@ export function createTelegramApi({
           limit,
           allowed_updates: allowedUpdates,
         },
-        { ...opts, timeoutMs: opts.timeoutMs ?? (timeout + 15) * 1000 },
+        {
+          ...opts,
+          // Keep long-poll off the shared keep-alive socket pool so outbound
+          // sendMessage / sendMedia calls never stall behind getUpdates.
+          headers: { Connection: "close", ...(opts.headers || {}) },
+          timeoutMs: opts.timeoutMs ?? (timeout + 15) * 1000,
+        },
       ),
     getFile: ({ file_id }, opts) => call("getFile", { file_id }, opts),
     sendMessage: ({ chat_id, text, parse_mode, reply_to_message_id, message_thread_id, disable_notification }, opts) =>

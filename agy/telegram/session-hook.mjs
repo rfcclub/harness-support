@@ -68,6 +68,7 @@ export async function recordAgySession(input = {}, env = process.env) {
   const dataDir = appDataDir(env);
   const candidateShim = join(dataDir, "bin", "agentapi");
   const session = {
+    ...prev,
     conversationId,
     agentapiPath: existsSync(candidateShim) ? candidateShim : prev.agentapiPath || "",
     agentapiExe: env.ANTIGRAVITY_AGENTAPI_EXE || prev.agentapiExe || "",

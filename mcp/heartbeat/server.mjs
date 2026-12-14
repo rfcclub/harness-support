@@ -7,7 +7,7 @@ import { execFile } from "node:child_process";
 import { createInterface } from "node:readline";
 import * as core from "./lib/core.mjs";
 
-const VERSION = "0.3.0";
+const VERSION = "0.3.1";
 const home = core.heartbeatHome();
 const wakeMethod = process.env.HEARTBEAT_WAKE_METHOD || "";
 const wakeCheckMs = core.positive(process.env.HEARTBEAT_WAKE_CHECK_MS, 60_000);

@@ -1,11 +1,34 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { mkdtemp, writeFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as core from "../lib/core.mjs";
 
 const tmp = () => mkdtemp(join(tmpdir(), "heartbeat-"));
+const CORE = new URL("../lib/core.mjs", import.meta.url).href;
+
+// Several sessions load one server each and share a home, so these run in separate processes.
+const inProcesses = (count, body) => Promise.all(Array.from({ length: count }, (_, i) =>
+  promisify(execFile)(process.execPath, ["--input-type=module", "-e",
+    `import * as core from ${JSON.stringify(CORE)}; const i = ${i}; ${body}`])));
+
+test("processes sharing a home lose no queued task", async () => {
+  const home = await tmp();
+  await inProcesses(8, `for (let n = 0; n < 10; n++) await core.enqueue(${JSON.stringify(home)}, i + "-" + n);`);
+  assert.equal((await core.listQueue(home)).length, 80);
+});
+
+test("processes sharing a home hand each task out once", async () => {
+  const home = await tmp();
+  for (let n = 0; n < 40; n++) await core.enqueue(home, "task-" + n);
+  const runs = await inProcesses(8, `let t; while ((t = await core.dequeue(${JSON.stringify(home)}))) console.log(t);`);
+  const taken = runs.flatMap((r) => r.stdout.split("\n").filter(Boolean));
+  assert.equal(taken.length, 40);
+  assert.equal(new Set(taken).size, 40);
+});
 const cfg = (over = {}) => ({ ...core.DEFAULT_CONFIG, promptFile: "/nonexistent", ...over });
 const MIN = 60_000;
 

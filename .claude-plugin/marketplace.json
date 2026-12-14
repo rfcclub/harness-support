@@ -6,7 +6,7 @@
   "plugins": [
     {
       "name": "heartbeat",
-      "source": "./claude/heartbeat",
+      "source": "./plugins/claude/heartbeat",
       "description": "Wake an idle Claude Code session on a schedule with the shared heartbeat tick prompt"
     }
   ]

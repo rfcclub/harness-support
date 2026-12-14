@@ -1,7 +1,7 @@
 // Shared heartbeat core: configuration, tick prompt, task queue, daily log and
 // the schedule rule. Plain Node ESM with no dependencies, so every harness
 // adapter can use it.
-import { readFile, writeFile, appendFile, mkdir, rename } from "node:fs/promises";
+import { readFile, writeFile, appendFile, mkdir, rename, rmdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -99,17 +99,45 @@ export async function readState(home) {
   return { ...defaultState, ...(await readJson(join(home, "state.json"), {})) };
 }
 
-// Read-modify-write of the state and queue files runs one at a time in this
-// process, so concurrent tool calls and the wake timer cannot lose updates.
+// Read-modify-write of the state and queue files runs one at a time: in this
+// process through a promise chain, and across the processes that share a home
+// (one server per session) through a lock directory.
+const STALE_LOCK_MS = 10_000;
+const LOCK_WAIT_MS = 15_000;
+
+async function locked(home, fn) {
+  await mkdir(home, { recursive: true });
+  const lock = join(home, ".lock");
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      await mkdir(lock);
+      break;
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      // A holder that was killed leaves the directory behind.
+      const age = await stat(lock).then((s) => Date.now() - s.mtimeMs, () => 0);
+      if (age > STALE_LOCK_MS) await rmdir(lock).catch(() => {});
+      else if (Date.now() > deadline) throw new Error("the heartbeat home stayed locked");
+      else await new Promise((resolve) => setTimeout(resolve, 5 + Math.random() * 20));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    await rmdir(lock).catch(() => {});
+  }
+}
+
 let writes = Promise.resolve();
-function serial(fn) {
-  const run = writes.then(fn);
+function serial(home, fn) {
+  const run = writes.then(() => locked(home, fn));
   writes = run.catch(() => {});
   return run;
 }
 
 export function writeState(home, patch) {
-  return serial(async () => {
+  return serial(home, async () => {
     const next = { ...(await readState(home)), ...patch };
     await writeJsonAtomic(join(home, "state.json"), next);
     return next;
@@ -121,7 +149,7 @@ export function writeState(home, patch) {
  * run as one step, so a sleep requested before it is never overtaken.
  */
 export function claimWake(home, { startedAt, cfg, now = Date.now() }) {
-  return serial(async () => {
+  return serial(home, async () => {
     const state = await readState(home);
     if (isAsleep(state, now)) return false;
     const lastFireAt = state.wake_last_fire_at ? Date.parse(state.wake_last_fire_at) : null;
@@ -163,7 +191,7 @@ export async function enqueue(home, task, { front = false, notBefore } = {}) {
     if (!Number.isFinite(at)) throw new Error("not_before must be a date and time, for example 2026-01-31T09:00:00Z");
     item.not_before = new Date(at).toISOString();
   }
-  return serial(async () => {
+  return serial(home, async () => {
     const q = await loadQueue(home);
     if (front) q.unshift(item);
     else q.push(item);
@@ -174,7 +202,7 @@ export async function enqueue(home, task, { front = false, notBefore } = {}) {
 
 /** Takes the first task that is due; tasks still waiting keep their place. */
 export function dequeue(home, now = Date.now()) {
-  return serial(async () => {
+  return serial(home, async () => {
     const q = await loadQueue(home);
     const index = q.findIndex((item) => isDueTask(item, now));
     if (index < 0) return null;
@@ -191,7 +219,7 @@ export async function queueWaiting(home, now = Date.now()) {
 }
 
 export function removeTask(home, id) {
-  return serial(async () => {
+  return serial(home, async () => {
     const q = await loadQueue(home);
     const rest = q.filter((item) => item.id !== id);
     if (rest.length === q.length) return false;
@@ -207,7 +235,7 @@ export async function listQueue(home) {
 }
 
 export function clearQueue(home) {
-  return serial(() => saveQueue(home, []));
+  return serial(home, () => saveQueue(home, []));
 }
 
 // ---- daily log ----

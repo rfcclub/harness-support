@@ -101,10 +101,10 @@ test("releasing leaves a lock that someone else now holds", async () => {
   const lock = join(home, ".lock");
   await core.withLock(home, async () => {
     await rm(lock, { recursive: true, force: true });
+    // An empty directory is what rmdir alone would remove.
     await mkdir(lock);
-    await writeFile(join(lock, "other-owner"), "");
   });
-  assert.deepEqual(await readdir(lock), ["other-owner"]);
+  assert.equal(await exists(lock), true);
 });
 
 test("processes that find the same stale lock still take it in turn", async () => {

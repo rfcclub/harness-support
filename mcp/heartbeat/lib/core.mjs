@@ -125,6 +125,8 @@ async function breakStaleLock(lock) {
     if (err.code === "ENOTDIR" && (await isStale(lock))) await unlink(lock).catch(() => {});
     return;
   }
+  // An empty directory is judged by its own age.
+  if (!names.length && !(await isStale(lock))) return;
   for (const name of names) if (!(await isStale(join(lock, name)))) return;
   for (const name of names) await unlink(join(lock, name)).catch(() => {});
   await rmdir(lock).catch(() => {});

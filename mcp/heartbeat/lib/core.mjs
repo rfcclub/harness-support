@@ -1,7 +1,7 @@
 // Shared heartbeat core: configuration, tick prompt, task queue, daily log and
 // the schedule rule. Plain Node ESM with no dependencies, so every harness
 // adapter can use it.
-import { readFile, writeFile, appendFile, mkdir, rename, rmdir, stat } from "node:fs/promises";
+import { readFile, writeFile, appendFile, mkdir, rename, rmdir, rm, readdir, lstat, unlink, utimes } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -101,37 +101,80 @@ export async function readState(home) {
 
 // Read-modify-write of the state and queue files runs one at a time: in this
 // process through a promise chain, and across the processes that share a home
-// (one server per session) through a lock directory.
-const STALE_LOCK_MS = 10_000;
-const LOCK_WAIT_MS = 15_000;
+// (one server per session) through a lock directory. The directory holds one
+// file named after its holder, who keeps that file's mtime fresh; a lock whose
+// files have all gone stale belonged to a process that died.
+export const lockTimings = { staleMs: 10_000, waitMs: 15_000 };
+// What renaming onto a lock that is already there fails with, by platform.
+const LOCK_HELD = new Set(["EEXIST", "ENOTEMPTY", "ENOTDIR", "EPERM", "EACCES"]);
 
-async function locked(home, fn) {
+const isStale = (path) =>
+  lstat(path).then((s) => Date.now() - s.mtimeMs > lockTimings.staleMs, () => false);
+
+/**
+ * Removes a dead holder's lock. Only that holder's own files are unlinked, and
+ * rmdir refuses a directory with anything in it, so a lock taken meanwhile by
+ * someone else stays.
+ */
+async function breakStaleLock(lock) {
+  let names;
+  try {
+    names = await readdir(lock);
+  } catch (err) {
+    // A plain file where the lock should be; unlink cannot remove a directory.
+    if (err.code === "ENOTDIR" && (await isStale(lock))) await unlink(lock).catch(() => {});
+    return;
+  }
+  for (const name of names) if (!(await isStale(join(lock, name)))) return;
+  for (const name of names) await unlink(join(lock, name)).catch(() => {});
+  await rmdir(lock).catch(() => {});
+}
+
+export async function withLock(home, fn) {
   await mkdir(home, { recursive: true });
   const lock = join(home, ".lock");
-  const deadline = Date.now() + LOCK_WAIT_MS;
-  for (;;) {
-    try {
-      await mkdir(lock);
-      break;
-    } catch (err) {
-      if (err.code !== "EEXIST") throw err;
-      // A holder that was killed leaves the directory behind.
-      const age = await stat(lock).then((s) => Date.now() - s.mtimeMs, () => 0);
-      if (age > STALE_LOCK_MS) await rmdir(lock).catch(() => {});
-      else if (Date.now() > deadline) throw new Error("the heartbeat home stayed locked");
-      else await new Promise((resolve) => setTimeout(resolve, 5 + Math.random() * 20));
+  const owner = randomUUID();
+  // Built aside and renamed into place, so a held lock is never empty.
+  const mine = join(home, `.lock.${owner}`);
+  const touch = (dir) => {
+    const now = new Date();
+    return utimes(join(dir, owner), now, now);
+  };
+  await mkdir(mine);
+  try {
+    await writeFile(join(mine, owner), "");
+    const deadline = Date.now() + lockTimings.waitMs;
+    for (;;) {
+      // Fresh at the moment it becomes the lock, however long the wait was.
+      await touch(mine);
+      try {
+        await rename(mine, lock);
+        break;
+      } catch (err) {
+        if (!LOCK_HELD.has(err.code)) throw err;
+      }
+      // Checked on every pass, also when a stale lock cannot be removed.
+      if (Date.now() > deadline) throw new Error("the heartbeat home stayed locked");
+      await breakStaleLock(lock);
+      await new Promise((resolve) => setTimeout(resolve, 5 + Math.random() * 20));
     }
+  } catch (err) {
+    await rm(mine, { recursive: true, force: true });
+    throw err;
   }
+  const refresh = setInterval(() => touch(lock).catch(() => {}), lockTimings.staleMs / 4);
   try {
     return await fn();
   } finally {
-    await rmdir(lock).catch(() => {});
+    clearInterval(refresh);
+    // Fails for a lock that is no longer ours, which then stays.
+    await unlink(join(lock, owner)).then(() => rmdir(lock)).catch(() => {});
   }
 }
 
 let writes = Promise.resolve();
 function serial(home, fn) {
-  const run = writes.then(() => locked(home, fn));
+  const run = writes.then(() => withLock(home, fn));
   writes = run.catch(() => {});
   return run;
 }

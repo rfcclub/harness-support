@@ -2,9 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, writeFile, readFile } from "node:fs/promises";
+import { mkdtemp, writeFile, readFile, mkdir, readdir, rm, utimes, access } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import * as core from "../lib/core.mjs";
 
 const tmp = () => mkdtemp(join(tmpdir(), "heartbeat-"));
@@ -29,6 +30,105 @@ test("processes sharing a home hand each task out once", async () => {
   assert.equal(taken.length, 40);
   assert.equal(new Set(taken).size, 40);
 });
+// ---- the shared-home lock ----
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const old = new Date("2020-01-01T00:00:00Z");
+const age = (path) => utimes(path, old, old);
+const exists = (path) => access(path).then(() => true, () => false);
+
+async function withTimings(patch, fn) {
+  const before = { ...core.lockTimings };
+  Object.assign(core.lockTimings, patch);
+  try {
+    return await fn();
+  } finally {
+    Object.assign(core.lockTimings, before);
+  }
+}
+
+// A wait that never ends must fail the test, not hang the run.
+const within = (ms, promise) => Promise.race([
+  promise,
+  sleep(ms).then(() => { throw new Error("still waiting after " + ms + " ms"); }),
+]);
+
+test("a stale lock that cannot be removed ends the wait with an error", async () => {
+  const home = await tmp();
+  await mkdir(join(home, ".lock", "nested"), { recursive: true });
+  await age(join(home, ".lock", "nested"));
+  await age(join(home, ".lock"));
+  try {
+    await withTimings({ staleMs: 100, waitMs: 300 }, () =>
+      assert.rejects(within(3000, core.enqueue(home, "a")), /stayed locked/));
+  } finally {
+    await rm(join(home, ".lock"), { recursive: true, force: true });
+  }
+});
+
+test("a stale lock left by a killed holder is taken over, whatever it contains", async () => {
+  for (const leave of [
+    async (lock) => { await mkdir(lock); },
+    async (lock) => { await mkdir(lock); await writeFile(join(lock, "x"), ""); await age(join(lock, "x")); },
+    async (lock) => { await writeFile(lock, ""); },
+  ]) {
+    const home = await tmp();
+    await leave(join(home, ".lock"));
+    await age(join(home, ".lock"));
+    await withTimings({ staleMs: 100, waitMs: 1000 }, () => within(3000, core.enqueue(home, "a")));
+    assert.deepEqual(await core.listQueue(home), ["a"]);
+  }
+});
+
+test("a holder that runs past the stale age keeps its lock", async () => {
+  const home = await tmp();
+  await withTimings({ staleMs: 200, waitMs: 3000 }, async () => {
+    const order = [];
+    const slow = core.withLock(home, async () => {
+      order.push("slow in");
+      await sleep(700);
+      order.push("slow out");
+    });
+    while (!order.length) await sleep(5);
+    const next = core.withLock(home, async () => order.push("next in"));
+    await Promise.all([slow, next]);
+    assert.deepEqual(order, ["slow in", "slow out", "next in"]);
+  });
+  assert.equal(await exists(join(home, ".lock")), false);
+});
+
+test("releasing leaves a lock that someone else now holds", async () => {
+  const home = await tmp();
+  const lock = join(home, ".lock");
+  await core.withLock(home, async () => {
+    await rm(lock, { recursive: true, force: true });
+    await mkdir(lock);
+    await writeFile(join(lock, "other-owner"), "");
+  });
+  assert.deepEqual(await readdir(lock), ["other-owner"]);
+});
+
+test("processes that find the same stale lock still take it in turn", async () => {
+  const home = await tmp();
+  for (let round = 0; round < 5; round++) {
+    await mkdir(join(home, ".lock"));
+    await writeFile(join(home, ".lock", "dead"), "");
+    await age(join(home, ".lock", "dead"));
+    await age(join(home, ".lock"));
+    await inProcesses(8, `await core.enqueue(${JSON.stringify(home)}, "r${round}-" + i);`);
+  }
+  assert.equal((await core.listQueue(home)).length, 40);
+  assert.deepEqual((await readdir(home)).filter((name) => name.startsWith(".lock")), []);
+});
+
+test("relative links in the README lead somewhere", async () => {
+  const readme = fileURLToPath(new URL("../README.md", import.meta.url));
+  const links = [...(await readFile(readme, "utf8")).matchAll(/\]\((?!https?:|#)([^)]+)\)/g)].map((m) => m[1]);
+  assert.ok(links.length > 0);
+  const dead = [];
+  for (const link of links) if (!(await exists(resolve(dirname(readme), link)))) dead.push(link);
+  assert.deepEqual(dead, []);
+});
+
 const cfg = (over = {}) => ({ ...core.DEFAULT_CONFIG, promptFile: "/nonexistent", ...over });
 const MIN = 60_000;
 

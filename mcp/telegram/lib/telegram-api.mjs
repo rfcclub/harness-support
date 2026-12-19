@@ -379,7 +379,7 @@ export function createTelegramApi({
         },
       ),
     getFile: ({ file_id }, opts) => call("getFile", { file_id }, opts),
-    sendMessage: ({ chat_id, text, parse_mode, reply_to_message_id, message_thread_id, disable_notification }, opts) =>
+    sendMessage: ({ chat_id, text, parse_mode, reply_to_message_id, message_thread_id, disable_notification, reply_markup }, opts) =>
       call(
         "sendMessage",
         {
@@ -389,11 +389,14 @@ export function createTelegramApi({
           reply_parameters: buildReplyParams(reply_to_message_id),
           message_thread_id,
           disable_notification,
+          reply_markup,
         },
         opts,
       ),
-    editMessageText: ({ chat_id, message_id, text, parse_mode }, opts) =>
-      call("editMessageText", { chat_id, message_id: Number(message_id), text, parse_mode }, opts),
+    editMessageText: ({ chat_id, message_id, text, parse_mode, reply_markup }, opts) =>
+      call("editMessageText", { chat_id, message_id: Number(message_id), text, parse_mode, reply_markup }, opts),
+    answerCallbackQuery: ({ callback_query_id, text, show_alert }, opts) =>
+      call("answerCallbackQuery", { callback_query_id, text, show_alert }, opts),
     deleteMessage: ({ chat_id, message_id }, opts) =>
       call("deleteMessage", { chat_id, message_id: Number(message_id) }, opts),
     setMessageReaction: ({ chat_id, message_id, emoji, is_big }, opts) =>

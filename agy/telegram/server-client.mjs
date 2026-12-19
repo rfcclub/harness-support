@@ -143,7 +143,7 @@ export function parseModelsOutput(raw) {
   for (const rawLine of clean.split("\n")) {
     const line = rawLine.trim();
     if (!line || line.startsWith("Fetching ") || /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/.test(line)) continue;
-    const m = /^([a-z0-9][a-z0-9._-]+)\s{2,}(.+)$/.exec(line);
+    const m = /^([a-z0-9][a-z0-9._-]+)(?:\t+|\s{2,})(.+)$/.exec(line);
     if (!m) continue;
     const id = m[1];
     const label = m[2].trim();
@@ -249,6 +249,33 @@ export async function listAgyModels({ agyBin = resolveAgyBin(), env = process.en
     exec,
   });
   return parseModelsOutput(`${stdout}\n${stderr}`);
+}
+
+export async function getAgyUsage({ agyBin = resolveAgyBin(), env = process.env, exec = execFile } = {}) {
+  const { stdout, stderr } = await execAsync(agyBin, ["usage"], {
+    env: sharedServerEnv(env),
+    timeoutMs: 15_000,
+    exec,
+  });
+  return stripAnsi(stdout || stderr).trim();
+}
+
+export async function listAgyPlugins({ agyBin = resolveAgyBin(), env = process.env, exec = execFile } = {}) {
+  const { stdout, stderr } = await execAsync(agyBin, ["plugin", "list"], {
+    env: sharedServerEnv(env),
+    timeoutMs: 15_000,
+    exec,
+  });
+  return stripAnsi(stdout || stderr).trim();
+}
+
+export async function listAgyMcp({ agyBin = resolveAgyBin(), env = process.env, exec = execFile } = {}) {
+  const { stdout, stderr } = await execAsync(agyBin, ["mcp", "list"], {
+    env: sharedServerEnv(env),
+    timeoutMs: 15_000,
+    exec,
+  });
+  return stripAnsi(stdout || stderr).trim();
 }
 
 export function parseAgyJsonOutput(raw) {

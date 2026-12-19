@@ -65,6 +65,7 @@ export function createPoller({
   api,
   home,
   onMessage = async () => {},
+  onCallbackQuery = null,
   lockRetryMs = 5_000,
   log = (msg) => process.stderr.write(`[telegram-mcp] ${msg}\n`),
 }) {
@@ -73,7 +74,52 @@ export function createPoller({
   let lock = null;
   let state = { running: false, lockHeld: false, lastPollAt: null, lastError: null, receivedCount: 0 };
 
+  async function handleCallback(cq) {
+    if (typeof onCallbackQuery !== "function") return;
+    const msg = cq?.message;
+    const chat = msg?.chat;
+    const from = cq?.from;
+    if (!chat || !from || from.is_bot) return;
+
+    const cfg = await readConfig(home);
+    const access = await readAccess(home);
+    const chatType = chat.type || "private";
+    const userId = String(from.id);
+    const chatId = String(chat.id);
+    const allowedUser = isUserAllowed(access, userId);
+
+    if (chatType === "private") {
+      if (cfg.dmPolicy === "disabled" || !allowedUser) return;
+    } else if (chatType === "group" || chatType === "supergroup") {
+      if (cfg.groupPolicy !== "allowlist" || !isGroupAllowed(access, chatId) || !allowedUser) return;
+    } else {
+      return;
+    }
+
+    try {
+      await onCallbackQuery({
+        id: String(cq.id),
+        data: String(cq.data || ""),
+        chatId,
+        chatType,
+        messageId: msg.message_id || null,
+        from: {
+          id: userId,
+          username: from.username || null,
+          firstName: from.first_name || null,
+          lastName: from.last_name || null,
+        },
+      });
+    } catch (err) {
+      log(`callback_query handler failed: ${err?.message ?? err}`);
+    }
+  }
+
   async function handleUpdate(update, signal) {
+    if (update.callback_query) {
+      await handleCallback(update.callback_query);
+      return;
+    }
     const isEdited = Boolean(update.edited_message);
     const msg = update.message || update.edited_message;
     if (!msg || !msg.chat || !msg.from || msg.from.is_bot) return;
@@ -184,7 +230,9 @@ export function createPoller({
             {
               offset: nextUpdateId,
               timeout: cfg.pollTimeoutSec,
-              allowedUpdates: ["message", "edited_message"],
+              allowedUpdates: typeof onCallbackQuery === "function"
+                ? ["message", "edited_message", "callback_query"]
+                : ["message", "edited_message"],
             },
             { signal },
           );

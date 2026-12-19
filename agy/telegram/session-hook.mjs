@@ -16,7 +16,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { appendFile, chmod, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export function telegramHome(env = process.env) {
@@ -59,9 +59,51 @@ async function readJsonSafe(filePath) {
   }
 }
 
+function pairStatePaths(env = process.env) {
+  const candidates = [];
+  if (env.AGY_PAIR_HOME) candidates.push(join(env.AGY_PAIR_HOME, "state.json"));
+  candidates.push(join(dirname(telegramHome(env)), ".agy-pair", "state.json"));
+  candidates.push(join(env.HOME || homedir(), ".agy-pair", "state.json"));
+  return [...new Set(candidates)];
+}
+
+export async function isPairWorkerSession(input = {}, conversationId = "", env = process.env) {
+  if (env.TELEGRAM_AGY_SKIP_SESSION_RECORD === "1" || env.AGY_PAIR_WORKER === "1") {
+    return true;
+  }
+  const agentName = String(
+    input.agent || input.agentName || input.agent_name || env.ANTIGRAVITY_AGENT || "",
+  ).trim();
+  const configuredWorkerAgent = String(env.AGY_PAIR_WORKER_AGENT || "pair-worker").trim();
+  if (agentName && configuredWorkerAgent && agentName === configuredWorkerAgent) {
+    return true;
+  }
+  if (!conversationId && !agentName) return false;
+
+  for (const statePath of pairStatePaths(env)) {
+    const state = await readJsonSafe(statePath);
+    if (!state || typeof state !== "object") continue;
+    const worker = state.worker && typeof state.worker === "object" ? state.worker : null;
+    if (agentName && state.workerAgent && agentName === String(state.workerAgent).trim()) {
+      return true;
+    }
+    if (conversationId && worker) {
+      if (
+        worker.conversationId === conversationId ||
+        worker.previousConversationId === conversationId ||
+        (Array.isArray(worker.knownConversationIds) && worker.knownConversationIds.includes(conversationId))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export async function recordAgySession(input = {}, env = process.env) {
   const conversationId = input.conversationId || input.conversation_id || env.ANTIGRAVITY_CONVERSATION_ID || "";
   if (!conversationId) return null;
+  if (await isPairWorkerSession(input, conversationId, env)) return null;
 
   const sessionPath = join(telegramHome(env), "agy-session.json");
   const prev = (await readJsonSafe(sessionPath)) || {};
@@ -183,6 +225,10 @@ export async function handleHookEvent(input = {}, env = process.env) {
   const notifyQueueDir = join(appDataDir(env), "notify-queue");
   const recordOutbound = env.TELEGRAM_AGY_RECORD_OUTBOUND !== "0";
   const drainEnabled = env.TELEGRAM_AGY_DRAIN_NOTIFY === "1";
+
+  if (await isPairWorkerSession(input, conversationId, env)) {
+    return {};
+  }
 
   if (event === "SessionStart" || event === "PreInvocation") {
     await recordAgySession(input, env);

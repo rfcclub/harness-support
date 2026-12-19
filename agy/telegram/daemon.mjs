@@ -15,14 +15,25 @@
 //
 // Zero dependencies; Node 20+.
 import { execFile } from "node:child_process";
-import { realpathSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { realpathSync, watch } from "node:fs";
+import { mkdir, readdir, readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { pairHome } from "../pair/controller.mjs";
 import { createPoller, formatWakeText } from "../../mcp/telegram/lib/poller.mjs";
 import { loadToken, readAccess, readLastOutbound } from "../../mcp/telegram/lib/store.mjs";
 import { createTelegramApi, splitText, TELEGRAM_MAX_TEXT } from "../../mcp/telegram/lib/telegram-api.mjs";
-import { handleSlashCommand, parseSlashCommand, prewarmModelsCache, TELEGRAM_BOT_COMMANDS } from "./commands.mjs";
+import {
+  addSessionUsage,
+  compactMainSession,
+  handleCallbackQuery,
+  handleSlashCommand,
+  parseSlashCommand,
+  prewarmModelsCache,
+  resolveMainAutoCompactTokens,
+  sessionUsageTokenCount,
+  TELEGRAM_BOT_COMMANDS,
+} from "./commands.mjs";
 import {
   ensureServerRunning,
   getServerStatus,
@@ -88,11 +99,27 @@ export function isAuthError(err) {
   return AUTH_ERROR_RE.test(String(err?.message ?? err ?? ""));
 }
 
+const TRANSIENT_AUTH_STATUS_RE =
+  /\b(?:unavailable|deadline_exceeded|context deadline exceeded|timed? out|transient|econnreset|econnrefused|network)\b/i;
+
 export function isAuthHealthy(status) {
   if (!status || typeof status !== "object") return true;
   const auth = String(status.auth || "").trim().toLowerCase();
   if (!auth) return true;
   return auth === "ok";
+}
+
+export function isTransientAuthStatus(status) {
+  if (!status || typeof status !== "object") return false;
+  const auth = String(status.auth || "").trim();
+  return Boolean(auth) && TRANSIENT_AUTH_STATUS_RE.test(auth);
+}
+
+export function tagDaemonServerPrompt(prompt, channel = "daemon") {
+  const body = String(prompt ?? "");
+  const tag = `[AGY_ROLE: server | channel=${channel}]`;
+  if (body.startsWith("[AGY_ROLE:")) return body;
+  return `${tag}\n${body}`;
 }
 
 export function buildDefaultHeartbeatPrompt({ chatId, intervalMin, nowIso }) {
@@ -103,6 +130,61 @@ export function buildDefaultHeartbeatPrompt({ chatId, intervalMin, nowIso }) {
   if (chatId) {
     lines.push(
       `Send a concise status or progress report to Telegram using telegram_send_message with chat_id="${chatId}". If nothing is pending, send a short alive status check-in.`,
+    );
+  }
+  return lines.join("\n");
+}
+
+export async function claimPairEvents(eventsDir) {
+  let names;
+  try {
+    names = await readdir(eventsDir);
+  } catch {
+    return [];
+  }
+  const files = names.filter((n) => n.endsWith(".json")).sort();
+  if (files.length === 0) return [];
+  const claimed = [];
+  for (const name of files) {
+    const filePath = join(eventsDir, name);
+    try {
+      const raw = await readFile(filePath, "utf8");
+      await unlink(filePath);
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") claimed.push(parsed);
+    } catch {
+      // Ignore already-claimed or malformed event file.
+    }
+  }
+  return claimed;
+}
+
+export function buildPairWakePrompt(events, { chatId = "" } = {}) {
+  const lines = [
+    "[AGY_ROLE: server | channel=pair-watcher]",
+    "[agy-pair worker event]",
+    "Background pair-worker finished and needs Main review/decision.",
+  ];
+  for (const evt of events) {
+    if (evt.type === "error") {
+      lines.push(
+        `- ERROR task=${evt.taskId || "?"} step=${evt.stepId || "?"}: ${evt.error || "unknown error"}`,
+      );
+    } else {
+      const failChecks = Array.isArray(evt.verificationFailed) && evt.verificationFailed.length
+        ? ` failedChecks=[${evt.verificationFailed.join(",")}]`
+        : "";
+      lines.push(
+        `- ${String(evt.status || "review").toUpperCase()} task=${evt.taskId || "?"} step=${evt.stepId || "?"} (${(evt.stepIndex ?? 0) + 1}/${evt.totalSteps || "?"}) report=${evt.reportId || "?"} hash=${evt.checkpointHash || "?"}${failChecks}: ${evt.summary || ""}`,
+      );
+    }
+  }
+  lines.push(
+    "Call pair_inspect on the reportId, then call pair_decide (approve/revise/answer/cancel) or pair_status.",
+  );
+  if (chatId) {
+    lines.push(
+      `When the task completes, blocks, needs Thoor's input, or errors, send a concise Vietnamese update via telegram_send_message (chat_id="${chatId}").`,
     );
   }
   return lines.join("\n");
@@ -141,6 +223,7 @@ export function createAgyTelegramDaemon({
   home = telegramHome(env),
   agyBin = resolveAgyBin(env),
   agent = env.AGY_AGENT || "",
+  defaultModel = String(env.AGY_MODEL || "").trim(),
   cwd = env.AGY_CWD || "",
   addDirs = parseAddDirs(env.AGY_ADD_DIRS),
   dangerouslySkipPermissions = env.AGY_DANGEROUSLY_SKIP_PERMISSIONS === "1" ||
@@ -151,6 +234,14 @@ export function createAgyTelegramDaemon({
     : 55,
   reloginHint = env.AGY_RELOGIN_HINT || "agy acp --login",
   chatDelivery = String(env.AGY_CHAT_DELIVERY || "auto").trim().toLowerCase(),
+  typingRefreshMs = env.AGY_TYPING_REFRESH_MS !== undefined
+    ? Math.max(0, Number(env.AGY_TYPING_REFRESH_MS) || 0)
+    : 4_000,
+  pairEventsDir = env.AGY_PAIR_EVENTS_DIR || join(pairHome(env), "events"),
+  pairWatchIntervalMs = env.AGY_PAIR_WATCH_MS !== undefined
+    ? Math.max(0, Number(env.AGY_PAIR_WATCH_MS) || 0)
+    : 3_000,
+  mainAutoCompactTokens,
   apiBase = env.TELEGRAM_API_BASE || "https://api.telegram.org",
   log = (msg) => process.stderr.write(`[agy-telegram-daemon] ${new Date().toISOString()} ${msg}\n`),
   deps = {},
@@ -167,23 +258,144 @@ export function createAgyTelegramDaemon({
     updateAgySession: deps.updateAgySession || updateAgySession,
     syncDiscoveryToSession: deps.syncDiscoveryToSession || syncDiscoveryToSession,
     runAgyPrintTurn: deps.runAgyPrintTurn || runAgyPrintTurn,
+    compactConversationDisk: deps.compactConversationDisk,
     deliverToAgy: deps.deliverToAgy || deliverToAgy,
     detectInteractiveTui: deps.detectInteractiveTui || detectInteractiveTui,
     handleSlashCommand: deps.handleSlashCommand || handleSlashCommand,
+    handleCallbackQuery: deps.handleCallbackQuery || handleCallbackQuery,
   };
+  const resolvedMainAutoCompactTokens = resolveMainAutoCompactTokens(env, mainAutoCompactTokens);
 
   let api = null;
   let poller = null;
   let heartbeatTimer = null;
   let keepAliveTimer = null;
+  let pairWatchTimer = null;
+  let pairWatcher = null;
+  let pairDrainInFlight = false;
   let stopped = false;
   let queue = Promise.resolve();
   let pendingTurns = 0;
   let lastHeartbeatAt = "";
   let nextHeartbeatAt = "";
   let authAlertSent = false;
+  let mainAutoCompactQueued = false;
+  const activeTypingStops = new Set();
+
+  function scheduleMainAutoCompact() {
+    if (stopped || mainAutoCompactQueued || resolvedMainAutoCompactTokens <= 0) return;
+    mainAutoCompactQueued = true;
+    void enqueueTurn("auto-compact", async () => {
+      try {
+        const latest = await fn.readAgySession(home);
+        if (!latest?.conversationId) return;
+        const used = sessionUsageTokenCount(latest.sessionUsage);
+        if (used < resolvedMainAutoCompactTokens) return;
+        const result = await compactMainSession({
+          home,
+          env,
+          agyBin,
+          agent,
+          cwd,
+          addDirs,
+          dangerouslySkipPermissions,
+          turnTimeoutSec,
+          focus: `Auto-compacted Main after reaching ${used} tokens (threshold ${resolvedMainAutoCompactTokens})`,
+          chatId: latest.chatId || "",
+          fn,
+        });
+        if (result.compacted) {
+          log(`auto-compacted Main ${result.previousConversationId} -> ${result.conversationId} (was ${used} tokens)`);
+        }
+      } catch (err) {
+        log(`auto-compact Main failed: ${err?.message ?? err}`);
+      } finally {
+        mainAutoCompactQueued = false;
+      }
+    }).catch(() => {
+      mainAutoCompactQueued = false;
+    });
+  }
+
+  async function recordMainPrintResult(res, extraPatch = {}) {
+    const prev = await fn.readAgySession(home).catch(() => ({}));
+    const sessionUsage = addSessionUsage(prev?.sessionUsage, res?.usage || { turns: 1 });
+    const updated = await fn.updateAgySession(
+      {
+        ...(res?.conversationId ? { conversationId: res.conversationId } : {}),
+        ...extraPatch,
+        sessionUsage,
+      },
+      { home, env },
+    );
+    if (
+      resolvedMainAutoCompactTokens > 0 &&
+      updated?.conversationId &&
+      sessionUsageTokenCount(updated.sessionUsage) >= resolvedMainAutoCompactTokens
+    ) {
+      scheduleMainAutoCompact();
+    }
+    return updated;
+  }
 
   const isQueueBusy = () => pendingTurns > 0;
+
+  async function shouldUseWake(session) {
+    if (!session?.conversationId) return false;
+    if (chatDelivery === "print") return false;
+    if (chatDelivery === "wake") return true;
+    return await fn.detectInteractiveTui({ agent });
+  }
+
+  function startTyping(chatId, { shouldStop = null, maxDurationMs = 0 } = {}) {
+    if (!api || typeof api.sendChatAction !== "function" || !chatId) {
+      return () => {};
+    }
+    let active = true;
+    let timer = null;
+    let checking = false;
+    const startedAt = Date.now();
+
+    const stop = () => {
+      if (!active) return;
+      active = false;
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      activeTypingStops.delete(stop);
+    };
+
+    const sendOnce = () => {
+      if (!active || stopped) return;
+      api.sendChatAction({ chat_id: String(chatId), action: "typing" }).catch(() => {});
+    };
+
+    activeTypingStops.add(stop);
+    sendOnce();
+
+    if (typingRefreshMs > 0) {
+      timer = setInterval(async () => {
+        if (!active || stopped) return stop();
+        if (maxDurationMs > 0 && Date.now() - startedAt >= maxDurationMs) return stop();
+        if (typeof shouldStop === "function") {
+          if (checking) return;
+          checking = true;
+          try {
+            if (await shouldStop()) return stop();
+          } catch {
+            // Keep refreshing until maxDurationMs or stop().
+          } finally {
+            checking = false;
+          }
+        }
+        sendOnce();
+      }, typingRefreshMs);
+      timer.unref?.();
+    }
+
+    return stop;
+  }
 
   function formatAuthAlert(detail) {
     return [
@@ -207,7 +419,7 @@ export function createAgyTelegramDaemon({
     return true;
   }
 
-  async function sendTelegramReply(chatId, text, replyToMessageId) {
+  async function sendTelegramReply(chatId, text, replyToMessageId, opts = {}) {
     if (!api || !chatId || !String(text || "").trim()) return;
     const chunks = splitText(String(text), TELEGRAM_MAX_TEXT);
     for (let i = 0; i < chunks.length; i++) {
@@ -215,6 +427,7 @@ export function createAgyTelegramDaemon({
         chat_id: String(chatId),
         text: chunks[i],
         reply_to_message_id: i === 0 ? replyToMessageId : undefined,
+        reply_markup: i === chunks.length - 1 ? opts.reply_markup : undefined,
       });
     }
   }
@@ -255,21 +468,33 @@ export function createAgyTelegramDaemon({
     const preview = buildNoticePreview(entry);
     const baseWake = formatWakeText(entry);
 
-    // When an interactive TUI is attached (and no /model override requires print
-    // mode), deliver directly into the live TUI console via agentapi send-message
-    // instead of spawning a concurrent headless `agy -p` turn.
-    const wantsWake =
-      Boolean(session.conversationId) &&
-      !session.model &&
-      (chatDelivery === "wake" ||
-        (chatDelivery !== "print" && (await fn.detectInteractiveTui({ agent }))));
-
-    if (wantsWake) {
+    // When wake mode is enabled (or an interactive TUI is attached), deliver
+    // directly via agentapi send-message instead of spawning `agy -p`.
+    if (await shouldUseWake(session)) {
       try {
-        await fn.deliverToAgy({ text: baseWake, message: entry }, { home, env });
-        log(`routed message ${entry.messageId || "?"} to live TUI (conversation=${session.conversationId})`);
+        await fn.deliverToAgy(
+          { text: tagDaemonServerPrompt(baseWake, "telegram-tui-wake"), message: entry },
+          { home, env },
+        );
+        const graceMs = Math.max(8_000, typingRefreshMs * 2);
+        startTyping(chatId, {
+          maxDurationMs: turnTimeoutSec * 1000,
+          shouldStop: async () => {
+            const last = await fn.readLastOutbound(home).catch(() => null);
+            if (last && Number(last.ts) >= startedAt && String(last.chatId) === String(chatId)) {
+              return true;
+            }
+            if (Date.now() - startedAt >= graceMs) {
+              const st = await fn.getServerStatus({ agyBin, env }).catch(() => null);
+              if (st && (st.activeTurns ?? 0) === 0) return true;
+            }
+            return false;
+          },
+        });
+        log(`routed message ${entry.messageId || "?"} via wake (conversation=${session.conversationId})`);
         return { conversationId: session.conversationId, deliveredVia: "wake" };
       } catch (err) {
+        if (chatDelivery === "wake") throw err;
         log(`live TUI wake failed (${err?.message ?? err}); falling back to headless print turn`);
       }
     }
@@ -284,27 +509,28 @@ export function createAgyTelegramDaemon({
     }
 
     const overviewHint = `(AGY display note: start your visible reply with \`telegram · ${sender}: ${preview}\` and, if you reply on Telegram, a second line \`telegram · sent → ${chatId}: <short preview>\`.)`;
-    const prompt = `${baseWake}\n${overviewHint}`;
+    const prompt = tagDaemonServerPrompt(`${baseWake}\n${overviewHint}`, "telegram-print");
 
-    const res = await fn.runAgyPrintTurn({
-      agyBin,
-      agent,
-      model: session.model || "",
-      conversationId: session.conversationId || "",
-      prompt,
-      addDirs,
-      dangerouslySkipPermissions,
-      timeoutSec: turnTimeoutSec,
-      cwd,
-      env,
-    });
-
-    if (res.conversationId) {
-      await fn.updateAgySession(
-        { conversationId: res.conversationId, chatId },
-        { home, env },
-      );
+    const stopTyping = startTyping(chatId);
+    let res;
+    try {
+      res = await fn.runAgyPrintTurn({
+        agyBin,
+        agent,
+        model: session.model || defaultModel,
+        conversationId: session.conversationId || "",
+        prompt,
+        addDirs,
+        dangerouslySkipPermissions,
+        timeoutSec: turnTimeoutSec,
+        cwd,
+        env,
+      });
+    } finally {
+      stopTyping();
     }
+
+    await recordMainPrintResult(res, { chatId });
     await maybeSendFallbackReply(chatId, startedAt, res.response, entry.messageId);
     return res;
   }
@@ -317,7 +543,7 @@ export function createAgyTelegramDaemon({
     if (cmd) {
       const ctx = {
         chatId,
-        reply: (text) => sendTelegramReply(chatId, text, entry.messageId),
+        reply: (text, opts) => sendTelegramReply(chatId, text, entry.messageId, opts),
         home,
         env,
         agyBin,
@@ -336,6 +562,7 @@ export function createAgyTelegramDaemon({
       };
       const execCmd = async () => {
         const startedAt = Date.now();
+        const stopTyping = startTyping(chatId);
         try {
           await fn.handleSlashCommand(cmd, ctx);
           log(`handled /${cmd.name} in ${Date.now() - startedAt}ms`);
@@ -346,6 +573,8 @@ export function createAgyTelegramDaemon({
         } catch (err) {
           log(`command /${cmd.name} error (${Date.now() - startedAt}ms): ${err?.message ?? err}`);
           await sendTelegramReply(chatId, `/${cmd.name} failed: ${err?.message ?? err}`, entry.messageId).catch(() => {});
+        } finally {
+          stopTyping();
         }
       };
       if (cmd.name === "new" || cmd.name === "compact") {
@@ -379,6 +608,29 @@ export function createAgyTelegramDaemon({
     });
   }
 
+  async function onCallbackQuery(cb) {
+    if (!api || !cb?.id) return;
+    await fn.handleCallbackQuery(cb, {
+      home,
+      env,
+      agyBin,
+      answerCallback: (text, opts = {}) =>
+        typeof api.answerCallbackQuery === "function"
+          ? api.answerCallbackQuery({ callback_query_id: cb.id, text, show_alert: opts.show_alert })
+          : Promise.resolve(),
+      editMessage: (text, opts = {}) =>
+        typeof api.editMessageText === "function" && cb.messageId
+          ? api.editMessageText({
+              chat_id: String(cb.chatId),
+              message_id: cb.messageId,
+              text,
+              reply_markup: opts.reply_markup,
+            })
+          : Promise.resolve(),
+      deps,
+    });
+  }
+
   async function runHeartbeatTick() {
     if (stopped) return { skipped: "stopped" };
     const now = new Date();
@@ -392,6 +644,10 @@ export function createAgyTelegramDaemon({
       await fn.syncDiscoveryToSession({ home, env }).catch(() => {});
       const st = ensured.status || (await fn.getServerStatus({ agyBin, env }));
       if (!isAuthHealthy(st)) {
+        if (isTransientAuthStatus(st)) {
+          log(`heartbeat skipped: transient agy auth check failure ("${st.auth}")`);
+          return { skipped: "transient_auth", auth: st.auth, alerted: false };
+        }
         log(`heartbeat paused: agy server auth is "${st.auth}"`);
         const alerted = await maybeAlertAuthIssue(`Auth: ${st.auth}`);
         return { skipped: "auth", auth: st.auth, alerted };
@@ -408,23 +664,48 @@ export function createAgyTelegramDaemon({
 
     const session = await fn.readAgySession(home);
     const chatId = await resolveHeartbeatChatId({ env, home, session, readAccessFn: fn.readAccess });
-    const prompt = await loadHeartbeatPrompt({
-      env,
-      home,
-      chatId,
-      intervalMin: heartbeatIntervalMin,
-      nowIso,
-    });
+    const prompt = tagDaemonServerPrompt(
+      await loadHeartbeatPrompt({
+        env,
+        home,
+        chatId,
+        intervalMin: heartbeatIntervalMin,
+        nowIso,
+      }),
+      "heartbeat",
+    );
 
     return enqueueTurn("heartbeat", async () => {
       const startedAt = Date.now();
       const latestSession = await fn.readAgySession(home);
+      if (await shouldUseWake(latestSession)) {
+        try {
+          await fn.deliverToAgy(
+            { text: prompt },
+            { home, env, title: "Heartbeat" },
+          );
+          lastHeartbeatAt = new Date().toISOString();
+          await fn.updateAgySession(
+            {
+              ...(chatId ? { chatId } : {}),
+              lastHeartbeatAt,
+              nextHeartbeatAt,
+            },
+            { home, env },
+          );
+          log(`heartbeat delivered via wake (conversation=${latestSession.conversationId})`);
+          return { ok: true, conversationId: latestSession.conversationId, deliveredVia: "wake" };
+        } catch (err) {
+          if (chatDelivery === "wake") throw err;
+          log(`heartbeat wake failed (${err?.message ?? err}); falling back to print turn`);
+        }
+      }
       let res;
       try {
         res = await fn.runAgyPrintTurn({
           agyBin,
           agent,
-          model: latestSession.model || "",
+          model: latestSession.model || defaultModel,
           conversationId: latestSession.conversationId || "",
           prompt,
           addDirs,
@@ -441,19 +722,90 @@ export function createAgyTelegramDaemon({
       }
       authAlertSent = false;
       lastHeartbeatAt = new Date().toISOString();
-      await fn.updateAgySession(
-        {
-          ...(res.conversationId ? { conversationId: res.conversationId } : {}),
-          ...(chatId ? { chatId } : {}),
-          lastHeartbeatAt,
-          nextHeartbeatAt,
-        },
-        { home, env },
-      );
+      await recordMainPrintResult(res, {
+        ...(chatId ? { chatId } : {}),
+        lastHeartbeatAt,
+        nextHeartbeatAt,
+      });
       await maybeSendFallbackReply(chatId, startedAt, res.response);
       log(`heartbeat completed (conversation=${res.conversationId || latestSession.conversationId || "none"})`);
       return { ok: true, conversationId: res.conversationId };
     });
+  }
+
+  async function runPairWakeTurn(events) {
+    if (!Array.isArray(events) || events.length === 0) return { skipped: "empty" };
+    await fn.ensureServerRunning({ agyBin, env });
+    await fn.syncDiscoveryToSession({ home, env }).catch(() => {});
+    const session = await fn.readAgySession(home);
+    const chatId = await resolveHeartbeatChatId({ env, home, session, readAccessFn: fn.readAccess });
+    const prompt = buildPairWakePrompt(events, { chatId });
+    const startedAt = Date.now();
+
+    if (await shouldUseWake(session)) {
+      try {
+        await fn.deliverToAgy({ text: prompt }, { home, env, title: "Pair" });
+        log(`delivered ${events.length} agy-pair event(s) via wake`);
+        return { ok: true, count: events.length, deliveredVia: "wake" };
+      } catch (err) {
+        if (chatDelivery === "wake") throw err;
+        log(`pair live TUI wake failed (${err?.message ?? err}); falling back to headless print turn`);
+      }
+    }
+
+    const res = await fn.runAgyPrintTurn({
+      agyBin,
+      agent,
+      model: session.model || defaultModel,
+      conversationId: session.conversationId || "",
+      prompt,
+      addDirs,
+      dangerouslySkipPermissions,
+      timeoutSec: turnTimeoutSec,
+      cwd,
+      env,
+    });
+    await recordMainPrintResult(res, {
+      ...(chatId ? { chatId } : {}),
+    });
+    const lastEvt = events[events.length - 1];
+    if (chatId && res.response && lastEvt?.type === "error") {
+      await maybeSendFallbackReply(chatId, startedAt, res.response);
+    }
+    log(`handled ${events.length} agy-pair event(s) via print turn`);
+    return { ok: true, count: events.length, conversationId: res.conversationId || session.conversationId || "" };
+  }
+
+  async function drainPairEvents() {
+    if (stopped || pairDrainInFlight || !pairEventsDir) return { skipped: "busy_or_stopped" };
+    pairDrainInFlight = true;
+    try {
+      const events = await claimPairEvents(pairEventsDir);
+      if (events.length === 0) return { count: 0 };
+      return await enqueueTurn(`pair-wake:${events[0].taskId || "evt"}`, () => runPairWakeTurn(events));
+    } finally {
+      pairDrainInFlight = false;
+    }
+  }
+
+  async function startPairWatcher() {
+    if (!pairWatchIntervalMs || !pairEventsDir) return;
+    await mkdir(pairEventsDir, { recursive: true, mode: 0o700 }).catch(() => {});
+    try {
+      pairWatcher = watch(pairEventsDir, { persistent: false }, (_eventType, filename) => {
+        if (!stopped && (!filename || String(filename).endsWith(".json"))) {
+          void drainPairEvents();
+        }
+      });
+      pairWatcher.on("error", () => {});
+    } catch {
+      // Fallback interval still polls cleanly.
+    }
+    pairWatchTimer = setInterval(() => {
+      void drainPairEvents();
+    }, pairWatchIntervalMs);
+    pairWatchTimer.unref?.();
+    void drainPairEvents();
   }
 
   function scheduleHeartbeat() {
@@ -493,8 +845,12 @@ export function createAgyTelegramDaemon({
         `agy shared server ${ensured.started ? "started" : "ready"} (pid=${ensured.status?.pid || "?"}, addr=${ensured.status?.address || "?"})`,
       );
       if (ensured.status && !isAuthHealthy(ensured.status)) {
-        log(`warning: agy shared server auth is "${ensured.status.auth}"`);
-        await maybeAlertAuthIssue(`Auth: ${ensured.status.auth}`);
+        if (isTransientAuthStatus(ensured.status)) {
+          log(`warning: transient agy auth check failure on startup ("${ensured.status.auth}")`);
+        } else {
+          log(`warning: agy shared server auth is "${ensured.status.auth}"`);
+          await maybeAlertAuthIssue(`Auth: ${ensured.status.auth}`);
+        }
       } else if (ensured.status?.auth) {
         authAlertSent = false;
       }
@@ -502,12 +858,13 @@ export function createAgyTelegramDaemon({
       log(`warning: could not ensure agy shared server on startup: ${err?.message ?? err}`);
     }
 
-    poller = fn.createPoller({ api, home, onMessage: onIncomingMessage, log });
+    poller = fn.createPoller({ api, home, onMessage: onIncomingMessage, onCallbackQuery, log });
     poller.start();
     if (!deps.handleSlashCommand && !deps.ensureServerRunning && !deps.createPoller && agyBin) {
       void prewarmModelsCache({ agyBin, env }).catch(() => {});
     }
     scheduleHeartbeat();
+    await startPairWatcher();
     // Keep the Node event loop alive while poller waits on unref'd lock-retry timers.
     if (!heartbeatTimer) {
       keepAliveTimer = setInterval(() => {}, 60_000);
@@ -517,9 +874,20 @@ export function createAgyTelegramDaemon({
 
   async function stop() {
     stopped = true;
+    for (const stopTyping of Array.from(activeTypingStops)) {
+      stopTyping();
+    }
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
+    }
+    if (pairWatchTimer) {
+      clearInterval(pairWatchTimer);
+      pairWatchTimer = null;
+    }
+    if (pairWatcher) {
+      pairWatcher.close();
+      pairWatcher = null;
     }
     if (keepAliveTimer) {
       clearInterval(keepAliveTimer);
@@ -536,7 +904,9 @@ export function createAgyTelegramDaemon({
     start,
     stop,
     onIncomingMessage,
+    onCallbackQuery,
     runHeartbeatTick,
+    drainPairEvents,
     isQueueBusy,
     getState: () => ({
       pendingTurns,

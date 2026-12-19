@@ -73,7 +73,10 @@ export function redactSecret(text, secret) {
   return out;
 }
 
-export async function deliverToAgy(payload, { home = telegramHome(), env = process.env, exec = execFile, fileExists = existsSync } = {}) {
+export async function deliverToAgy(
+  payload,
+  { home = telegramHome(), env = process.env, exec = execFile, fileExists = existsSync, title = "Telegram" } = {},
+) {
   const sessionPath = join(home, "agy-session.json");
   let session;
   try {
@@ -85,26 +88,31 @@ export async function deliverToAgy(payload, { home = telegramHome(), env = proce
     throw new Error("agy-session.json is missing conversationId");
   }
 
-  const msg = payload?.message || {};
+  const msg = payload?.message || null;
   const wakeText = String(payload?.text || "").trim();
   if (!wakeText) {
     throw new Error("wake payload is missing text");
   }
 
-  const sender = formatSender(msg.from);
-  const preview = buildNoticePreview(msg);
-  if (session.notifyQueueDir) {
-    await enqueueInlineNotice(session.notifyQueueDir, session.conversationId, {
-      ts: Date.now(),
-      channel: "telegram",
-      source: sender,
-      text: preview,
-    });
-  }
+  let sender = "telegram";
+  let preview = "";
+  let finalWakeText = wakeText;
+  if (msg && typeof msg === "object") {
+    sender = formatSender(msg.from);
+    preview = buildNoticePreview(msg);
+    if (session.notifyQueueDir) {
+      await enqueueInlineNotice(session.notifyQueueDir, session.conversationId, {
+        ts: Date.now(),
+        channel: "telegram",
+        source: sender,
+        text: preview,
+      });
+    }
 
-  const chatId = msg.chatId ? String(msg.chatId) : "telegram";
-  const overviewHint = `(AGY display note: start your visible reply with \`telegram · ${sender}: ${preview}\` and, if you reply on Telegram, a second line \`telegram · sent → ${chatId}: <short preview>\`.)`;
-  const finalWakeText = `${wakeText}\n${overviewHint}`;
+    const chatId = msg.chatId ? String(msg.chatId) : "telegram";
+    const overviewHint = `(AGY display note: start your visible reply with \`telegram · ${sender}: ${preview}\` and, if you reply on Telegram, a second line \`telegram · sent → ${chatId}: <short preview>\`.)`;
+    finalWakeText = `${wakeText}\n${overviewHint}`;
+  }
 
   const discovery = await readCliServerDiscovery(
     session.appDataDir ? { ...env, ANTIGRAVITY_APP_DATA_DIR: session.appDataDir } : env,
@@ -118,7 +126,7 @@ export async function deliverToAgy(payload, { home = telegramHome(), env = proce
       : session,
     { fileExists },
   );
-  const args = [...argsPrefix, "send-message", "--title=Telegram", session.conversationId, finalWakeText];
+  const args = [...argsPrefix, "send-message", `--title=${title || "Telegram"}`, session.conversationId, finalWakeText];
   const childEnv = {
     ...env,
     ...(lsAddress ? { ANTIGRAVITY_LS_ADDRESS: lsAddress } : {}),

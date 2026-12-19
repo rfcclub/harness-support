@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmod, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -182,4 +182,70 @@ test("wake.mjs queues inline preview and invokes agentapi with session env, reda
       return true;
     },
   );
+
+  // Internal wake (no message) uses custom title and omits Telegram display-note hint.
+  let internalArgs = null;
+  await deliverToAgy(
+    { text: "[AGY_ROLE: server | channel=heartbeat]\nping" },
+    {
+      home: tgHome,
+      title: "Heartbeat",
+      exec: (_cmd, args, _opts, cb) => {
+        internalArgs = args;
+        cb(null, "", "");
+      },
+    },
+  );
+  assert.equal(internalArgs[0], "send-message");
+  assert.equal(internalArgs[1], "--title=Heartbeat");
+  assert.equal(internalArgs[2], "conv-999");
+  assert.equal(internalArgs[3], "[AGY_ROLE: server | channel=heartbeat]\nping");
+});
+
+test("session-hook never overwrites Main agy-session.json for pair-worker sessions", async () => {
+  const root = await tmp();
+  const tgHome = join(root, "tg-home");
+  const pairHome = join(root, ".agy-pair");
+  const appDataDir = join(root, "agy-data");
+  await mkdir(pairHome, { recursive: true });
+  await writeFile(
+    join(pairHome, "state.json"),
+    JSON.stringify({
+      workerAgent: "pair-worker",
+      worker: {
+        conversationId: "worker-conv-active",
+        previousConversationId: "worker-conv-prev",
+        knownConversationIds: ["worker-conv-old"],
+      },
+    }),
+  );
+
+  const mainEnv = {
+    TELEGRAM_HOME: tgHome,
+    AGY_PAIR_HOME: pairHome,
+    ANTIGRAVITY_APP_DATA_DIR: appDataDir,
+  };
+  await handleHookEvent({ hookEventName: "SessionStart", conversationId: "main-conv-1" }, mainEnv);
+  const sessionPath = join(tgHome, "agy-session.json");
+  assert.equal(JSON.parse(await readFile(sessionPath, "utf8")).conversationId, "main-conv-1");
+
+  // 1. Explicit env guard skips recording.
+  await handleHookEvent(
+    { hookEventName: "SessionStart", conversationId: "fresh-worker-conv" },
+    { ...mainEnv, TELEGRAM_AGY_SKIP_SESSION_RECORD: "1" },
+  );
+  assert.equal(JSON.parse(await readFile(sessionPath, "utf8")).conversationId, "main-conv-1");
+
+  // 2. Agent name in hook payload skips recording.
+  await handleHookEvent(
+    { hookEventName: "PreInvocation", conversationId: "fresh-worker-conv-2", agent: "pair-worker" },
+    mainEnv,
+  );
+  assert.equal(JSON.parse(await readFile(sessionPath, "utf8")).conversationId, "main-conv-1");
+
+  // 3. Known worker conversationIds in .agy-pair/state.json skip recording even without worker env/agent.
+  for (const workerId of ["worker-conv-active", "worker-conv-prev", "worker-conv-old"]) {
+    await handleHookEvent({ hookEventName: "PreInvocation", conversationId: workerId }, mainEnv);
+    assert.equal(JSON.parse(await readFile(sessionPath, "utf8")).conversationId, "main-conv-1");
+  }
 });

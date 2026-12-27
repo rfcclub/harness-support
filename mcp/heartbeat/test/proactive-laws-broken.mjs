@@ -34,11 +34,11 @@ const gateAcceptsAll = () => "push";
 test("BROKEN hour law: an always-open window wrongly admits 22:00", () => {
   // The real inAllowedHours(22:00) is false; alwaysOpen says true. Asserting
   // the real answer against the wrong rule must fail.
-  assert.equal(p.inAllowedHours(local(22), p.DEFAULT_HOURS, "UTC"), alwaysOpen(22 * 60));
+  assert.equal(p.inAllowedHours(local(22), p.DEFAULT_HOURS), alwaysOpen(22 * 60));
 });
 
 test("BROKEN hour law: an always-closed window wrongly refuses 10:00", () => {
-  assert.equal(p.inAllowedHours(local(10), p.DEFAULT_HOURS, "UTC"), alwaysClosed(10 * 60));
+  assert.equal(p.inAllowedHours(local(10), p.DEFAULT_HOURS), alwaysClosed(10 * 60));
 });
 
 test("BROKEN hour law: an always-open window wrongly pushes a proposal at 22:00", () => {

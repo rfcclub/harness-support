@@ -34,7 +34,7 @@ test("allowed hours: inside, before open, after close, and a window that wraps m
 
 test("gate: expiry, changed source, already handled, outside hours, inside hours", () => {
   const now = TEN_LOCAL;
-  assert.equal(p.gateDecision({ id: "a", expiresAt: "2026-12-26T09:00:00Z" }, now, {}), "expire");
+  assert.equal(p.gateDecision({ id: "a", expiresAt: new Date(now - 60_000).toISOString() }, now, {}), "expire");
   assert.equal(p.gateDecision({ id: "a", sourceState: "old" }, now, { sourceState: "new" }), "expire");
   assert.equal(p.gateDecision({ id: "a" }, now, { alreadyHandled: true }), "drop");
   assert.equal(p.gateDecision({ id: "a" }, TWENTYTWO_LOCAL, {}), "wait");

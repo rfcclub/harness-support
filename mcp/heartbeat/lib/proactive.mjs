@@ -6,7 +6,8 @@
 // without touching the filesystem; the spool functions below wrap them.
 import { readFile, writeFile, mkdir, readdir, unlink, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { withLock } from "./core.mjs";
 
 // ---- pure rules ----
 
@@ -120,7 +121,8 @@ async function readJson(path, fallback) {
 
 async function writeJsonAtomic(path, value) {
   await mkdir(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.tmp`;
+  // A unique temp name: two writers in the same process must not share it.
+  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   await writeFile(tmp, JSON.stringify(value, null, 2));
   await rename(tmp, path);
 }
@@ -130,12 +132,17 @@ export async function readLedger(home) {
   return Array.isArray(raw) ? raw : [];
 }
 
-/** Adds one entry to the ledger; the caller holds the shared lock. */
-export async function appendLedger(home, entry) {
+/** Adds one entry to the ledger. The caller holds the shared lock. */
+async function appendLedgerLocked(home, entry) {
   const ledger = await readLedger(home);
   ledger.push(entry);
   await writeJsonAtomic(ledgerPath(home), ledger);
   return ledger;
+}
+
+/** Adds one entry to the ledger. Runs under the shared lock. */
+export async function appendLedger(home, entry) {
+  return withLock(home, () => appendLedgerLocked(home, entry));
 }
 
 /** Writes a proposal to the spool. A duplicate id overwrites the same file. */
@@ -143,7 +150,7 @@ export async function spoolProposal(home, proposal) {
   if (!proposal || typeof proposal !== "object") throw new Error("a proposal needs an id");
   assertProposalId(proposal.id);
   const record = { ...proposal, factKey: proposal.factKey ?? factKeyOf(proposal) };
-  await writeJsonAtomic(proposalPath(home, record.id), record);
+  await withLock(home, () => writeJsonAtomic(proposalPath(home, record.id), record));
   return record;
 }
 
@@ -180,49 +187,53 @@ export async function removeProposal(home, id) {
  * caller holds the shared lock. Returns { decision, reason, proposal? }.
  */
 export async function checkProposal(home, id, context = {}) {
-  const proposal = await readProposal(home, id);
-  if (!proposal) return { decision: "drop", reason: "missing" };
-  const ledger = await readLedger(home);
-  const agent = context.agent ?? proposal.agent;
-  const decision = decidePush({
-    ledger,
-    proposal,
-    agent,
-    now: context.now ?? Date.now(),
-    hours: context.hours,
-    timeZone: context.timeZone,
-    sourceState: context.sourceState,
-    alreadyHandled: context.alreadyHandled,
-  });
-  if (decision === "drop" || decision === "expire") {
-    await removeProposal(home, id);
-    await appendLedger(home, { id, factKey: proposal.factKey ?? factKeyOf(proposal), agent, decision, at: new Date(context.now ?? Date.now()).toISOString() });
-  } else if (decision === "wait") {
-    // A held proposal stays in the spool; the wait is recorded once so a
-    // repeated check at the same minute does not flood the ledger.
-    const ledgerNow = await readLedger(home);
-    const last = ledgerNow[ledgerNow.length - 1];
-    if (!last || last.id !== id || last.decision !== "wait") {
-      await appendLedger(home, { id, factKey: proposal.factKey ?? factKeyOf(proposal), agent, decision: "wait", at: new Date(context.now ?? Date.now()).toISOString() });
+  return withLock(home, async () => {
+    const proposal = await readProposal(home, id);
+    if (!proposal) return { decision: "drop", reason: "missing" };
+    const ledger = await readLedger(home);
+    const agent = context.agent ?? proposal.agent;
+    const decision = decidePush({
+      ledger,
+      proposal,
+      agent,
+      now: context.now ?? Date.now(),
+      hours: context.hours,
+      timeZone: context.timeZone,
+      sourceState: context.sourceState,
+      alreadyHandled: context.alreadyHandled,
+    });
+    if (decision === "drop" || decision === "expire") {
+      await removeProposal(home, id);
+      await appendLedgerLocked(home, { id, factKey: proposal.factKey ?? factKeyOf(proposal), agent, decision, at: new Date(context.now ?? Date.now()).toISOString() });
+    } else if (decision === "wait") {
+      // A held proposal stays in the spool; the wait is recorded once so a
+      // repeated check at the same minute does not flood the ledger.
+      const ledgerNow = await readLedger(home);
+      const last = ledgerNow[ledgerNow.length - 1];
+      if (!last || last.id !== id || last.decision !== "wait") {
+        await appendLedgerLocked(home, { id, factKey: proposal.factKey ?? factKeyOf(proposal), agent, decision: "wait", at: new Date(context.now ?? Date.now()).toISOString() });
+      }
     }
-  }
-  return { decision, proposal };
+    return { decision, proposal };
+  });
 }
 
 /** Marks a proposal as pushed, one ledger entry, and removes it from the spool. */
 export async function markPushed(home, id, context = {}) {
-  const proposal = await readProposal(home, id);
-  if (!proposal) return { decision: "drop", reason: "missing" };
-  const ledger = await readLedger(home);
-  const agent = context.agent ?? proposal.agent;
-  const refusal = claimRefusal(ledger, proposal, agent);
-  if (refusal) {
+  return withLock(home, async () => {
+    const proposal = await readProposal(home, id);
+    if (!proposal) return { decision: "drop", reason: "missing" };
+    const ledger = await readLedger(home);
+    const agent = context.agent ?? proposal.agent;
+    const refusal = claimRefusal(ledger, proposal, agent);
+    if (refusal) {
+      await removeProposal(home, id);
+      return { decision: "drop", reason: refusal };
+    }
+    await appendLedgerLocked(home, { id, factKey: proposal.factKey ?? factKeyOf(proposal), agent, decision: "pushed", at: new Date(context.now ?? Date.now()).toISOString() });
     await removeProposal(home, id);
-    return { decision: "drop", reason: refusal };
-  }
-  await appendLedger(home, { id, factKey: proposal.factKey ?? factKeyOf(proposal), agent, decision: "pushed", at: new Date(context.now ?? Date.now()).toISOString() });
-  await removeProposal(home, id);
-  return { decision: "push", proposal };
+    return { decision: "push", proposal };
+  });
 }
 
 /**
@@ -238,6 +249,6 @@ export async function readLastLook(home) {
 }
 
 export async function recordLook(home, fingerprint, now = Date.now()) {
-  await writeJsonAtomic(join(home, "look.json"), { fingerprint, at: new Date(now).toISOString() });
+  await withLock(home, () => writeJsonAtomic(join(home, "look.json"), { fingerprint, at: new Date(now).toISOString() }));
   return fingerprint;
 }

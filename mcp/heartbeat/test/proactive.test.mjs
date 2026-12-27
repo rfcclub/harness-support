@@ -115,3 +115,25 @@ test("spool: an id that escapes the spool is refused and nothing is written outs
   await p.spoolProposal(home, { id: "p1", agent: "agent-a", title: "ok" });
   assert.deepEqual((await p.listSpool(home)).map((i) => i.id), ["p1"]);
 });
+
+test("lock: two proposals with the same fact checked in parallel push only once", async () => {
+  const home = await tmp();
+  const base = { agent: "agent-a", kind: "report", title: "same fact", sourceState: "s1" };
+  await p.spoolProposal(home, { ...base, id: "p1" });
+  await p.spoolProposal(home, { ...base, id: "p2" });
+  const results = await Promise.all([
+    p.checkProposal(home, "p1", { agent: "agent-a", now: TEN_UTC, sourceState: "s1" }).then((r) => p.markPushed(home, "p1", { agent: "agent-a", now: TEN_UTC }).then((m) => ({ ...r, ...m }))),
+    p.checkProposal(home, "p2", { agent: "agent-a", now: TEN_UTC, sourceState: "s1" }).then((r) => p.markPushed(home, "p2", { agent: "agent-a", now: TEN_UTC }).then((m) => ({ ...r, ...m }))),
+  ]);
+  assert.equal(results.filter((r) => r.decision === "push").length, 1);
+  assert.equal(results.filter((r) => r.decision === "drop").length, 1);
+});
+
+test("lock: parallel ledger appends all land and no temp file is left behind", async () => {
+  const home = await tmp();
+  await Promise.all(Array.from({ length: 8 }, (_, i) => p.appendLedger(home, { id: `e${i}`, decision: "wait" })));
+  assert.equal((await p.readLedger(home)).length, 8);
+  const { readdir } = await import("node:fs/promises");
+  const leftovers = (await readdir(home)).filter((n) => n.endsWith(".tmp"));
+  assert.deepEqual(leftovers, []);
+});

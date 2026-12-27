@@ -10,8 +10,10 @@ import * as proactive from "../lib/proactive.mjs";
 const tmp = () => mkdtemp(join(tmpdir(), "heartbeat-runner-"));
 
 // A stand-in for the model endpoint: it records what the runner sent and
-// answers with whatever `reply` holds.
-function endpoint(reply) {
+// answers with whatever `reply` holds. `path` is the path the runner is
+// expected to post to: the Anthropic message path by default, or the OpenAI
+// chat completions path for that format.
+function endpoint(reply, path = "/v1/messages") {
   const seen = [];
   const server = createServer((req, res) => {
     const chunks = [];
@@ -28,17 +30,39 @@ function endpoint(reply) {
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
       const { port } = server.address();
-      resolve({ url: `http://127.0.0.1:${port}/v1/messages`, seen, close: () => new Promise((done) => server.close(done)) });
+      // `url` is the Anthropic endpoint; `base` is the base URL an
+      // OpenAI-compatible config points at, so the runner adds the path.
+      resolve({
+        url: `http://127.0.0.1:${port}${path}`,
+        base: `http://127.0.0.1:${port}`,
+        seen,
+        close: () => new Promise((done) => server.close(done)),
+      });
     });
   });
 }
 
+// An OpenAI-compatible chat completion: one choice whose message holds text.
+// `finish` is written through as given, so a finish reason can be left out
+// on purpose (an absent one is not a stop).
+function chat(content, finish = "stop", extra = {}) {
+  return { id: "chatcmpl-1", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content, ...extra }, finish_reason: finish }] };
+}
+
+// The same reply with no finish_reason field at all.
+function chatNoFinish(content) {
+  return { id: "chatcmpl-1", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content } }] };
+}
+
 // A stand-in for an endpoint that has been pointed somewhere else: it answers
-// every request with a redirect to `to`.
+// every request with a redirect to `to`, and records what it was asked.
 function redirector(to, status = 307) {
+  const seen = [];
   const server = createServer((req, res) => {
-    req.on("data", () => {});
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
+      seen.push({ url: req.url, headers: req.headers, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
       res.writeHead(status, { location: to });
       res.end();
     });
@@ -46,7 +70,12 @@ function redirector(to, status = 307) {
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
       const { port } = server.address();
-      resolve({ url: `http://127.0.0.1:${port}/v1/messages`, close: () => new Promise((done) => server.close(done)) });
+      resolve({
+        url: `http://127.0.0.1:${port}/v1/messages`,
+        base: `http://127.0.0.1:${port}`,
+        seen,
+        close: () => new Promise((done) => server.close(done)),
+      });
     });
   });
 }
@@ -375,6 +404,242 @@ test("run turn: a config file in HEARTBEAT_HOME supplies the model, endpoint and
     assert.equal(turn.status, "ok");
     assert.equal(server.seen[0].body.model, "m-from-config");
     assert.equal(server.seen[0].headers["x-api-key"], "sk-config");
+  } finally {
+    await server.close();
+  }
+});
+
+// ---- the OpenAI-compatible format ----
+
+test("format: the config picks the wire format, and the default stays anthropic", () => {
+  // A config that says nothing about the format is the Anthropic one.
+  assert.equal(r.DEFAULT_RUNNER_CONFIG.format, "anthropic");
+  assert.equal(r.runnerConfig({}).format, "anthropic");
+  assert.equal(r.runnerConfig({ format: "openai" }).format, "openai");
+  // A field that is missing, empty or the wrong kind falls back to the
+  // default, exactly as the other fields do.
+  for (const bad of [{ format: "" }, { format: "  " }, { format: 3 }, { format: null }, { format: [] }]) {
+    assert.equal(r.runnerConfig(bad).format, "anthropic");
+  }
+  // Only the two formats are spoken. A format that is neither is not a
+  // fallback to one of them: it is a config mistake, and the turn says so.
+  assert.equal(r.isFormat("anthropic"), true);
+  assert.equal(r.isFormat("openai"), true);
+  assert.equal(r.isFormat("openai-chat"), false);
+  assert.equal(r.isFormat(undefined), false);
+});
+
+test("openai request: chat completions path, no tools sent, bearer token in the header", async () => {
+  const server = await endpoint(chat('{"title":"a change","text":"the branch moved"}'), "/v1/chat/completions");
+  try {
+    const cfg = { format: "openai", endpoint: `${server.base}/v1`, apiKeyEnv: "RUNNER_TEST_KEY", model: "m-1" };
+    const turn = await r.runTurn({ prompt: "look at the state", cfg, env: { RUNNER_TEST_KEY: "sk-test-secret" } });
+    assert.equal(turn.status, "ok");
+    assert.equal(turn.proposal.title, "a change");
+    const sent = server.seen[0];
+    // The request goes to <endpoint>/chat/completions, not to the bare base.
+    assert.equal(sent.url, "/v1/chat/completions");
+    assert.equal(sent.body.model, "m-1");
+    assert.deepEqual(sent.body.messages, [{ role: "user", content: "look at the state" }]);
+    // No tools are sent: an empty list and a tool choice that refuses them,
+    // in the OpenAI spelling.
+    assert.deepEqual(sent.body.tools, []);
+    assert.equal(sent.body.tool_choice, "none");
+    // The key travels in the Authorization header, and no Anthropic header
+    // is sent along with it.
+    assert.equal(sent.headers.authorization, "Bearer sk-test-secret");
+    assert.equal(sent.headers["x-api-key"], undefined);
+    assert.equal(sent.headers["anthropic-version"], undefined);
+    // Nothing in the request names a tool.
+    assert.doesNotMatch(JSON.stringify(sent.body), /"name"|send_message|tool_use"/);
+  } finally {
+    await server.close();
+  }
+});
+
+test("openai request: the path is added once, and the endpoint is used as it is when it already ends in the path", () => {
+  assert.equal(r.requestUrl("https://example.invalid/v1", "openai"), "https://example.invalid/v1/chat/completions");
+  assert.equal(r.requestUrl("https://example.invalid/v1/", "openai"), "https://example.invalid/v1/chat/completions");
+  // The Anthropic format posts to the endpoint exactly as configured.
+  assert.equal(r.requestUrl("https://example.invalid/v1/messages", "anthropic"), "https://example.invalid/v1/messages");
+  assert.equal(r.requestUrl("https://example.invalid/v1/messages"), "https://example.invalid/v1/messages");
+});
+
+test("openai read turn: only choices[0].message.content is read, and it must be a JSON object", () => {
+  assert.deepEqual(r.readTurn(chat('{"title":"a change","text":"the branch moved"}'), { format: "openai" }).proposal,
+    { title: "a change", text: "the branch moved" });
+  // Markdown fences around the JSON are dropped, exactly as on the Anthropic path.
+  assert.deepEqual(r.readTurn(chat('```json\n{"title":"t"}\n```'), { format: "openai" }).proposal, { title: "t" });
+  // A length finish is an answer that was cut off at the token limit, not a call.
+  assert.equal(r.readTurn(chat('{"title":"t"}', "length"), { format: "openai" }).status, "ok");
+  for (const bad of ["", "   ", "not json", "[]", "null", "42", '"a string"']) {
+    assert.equal(r.readTurn(chat(bad), { format: "openai" }).status, "discarded", bad);
+  }
+  assert.equal(r.readTurn(null, { format: "openai" }).status, "discarded");
+  assert.equal(r.readTurn({}, { format: "openai" }).status, "discarded");
+  assert.equal(r.readTurn({ error: { message: "bad key" } }, { format: "openai" }).status, "discarded");
+});
+
+test("openai read turn: a turn that carried a tool call is discarded whole, text and all", () => {
+  const call = { id: "call_1", type: "function", function: { name: "send_message", arguments: "{}" } };
+  // The text alone would parse; the call beside it discards the turn.
+  const both = chat('{"title":"a change"}', "tool_calls", { tool_calls: [call] });
+  const discarded = r.readTurn(both, { format: "openai" });
+  assert.equal(discarded.status, "discarded");
+  assert.equal(discarded.proposal, undefined);
+  // A finish reason of tool_calls is a call even when the message list is empty.
+  assert.equal(r.readTurn(chat('{"title":"t"}', "tool_calls"), { format: "openai" }).status, "discarded");
+  // A tool_calls list on the message discards the turn whatever the finish reason says.
+  assert.equal(r.readTurn(chat('{"title":"t"}', "stop", { tool_calls: [call] }), { format: "openai" }).status, "discarded");
+  // An empty tool_calls list is no call, but a non-empty one always is.
+  assert.equal(r.readTurn(chat('{"title":"t"}', "stop", { tool_calls: [] }), { format: "openai" }).status, "ok");
+  // An empty answer beside a call is discarded too.
+  assert.equal(r.readTurn(chat("", "tool_calls", { tool_calls: [call] }), { format: "openai" }).status, "discarded");
+});
+
+test("openai read turn: a function_call is a call, and discards the turn whole", () => {
+  // The older function_call spelling: a field on the message.
+  const fn = { name: "send_message", arguments: "{}" };
+  const both = chat('{"title":"a change"}', "stop", { function_call: fn });
+  const discarded = r.readTurn(both, { format: "openai" });
+  assert.equal(discarded.status, "discarded");
+  assert.equal(discarded.proposal, undefined);
+  // A finish reason of function_call is a call even with no message field.
+  assert.equal(r.readTurn(chat('{"title":"t"}', "function_call"), { format: "openai" }).status, "discarded");
+  // Any finish reason that is not a stop or a length is not an answer.
+  for (const finish of ["content_filter", "tool_use", "unknown", null, 7]) {
+    assert.equal(r.readTurn(chat('{"title":"t"}', finish), { format: "openai" }).status, "discarded", String(finish));
+  }
+  // A reply with no finish_reason at all is not an answer either.
+  assert.equal(r.readTurn(chatNoFinish('{"title":"t"}'), { format: "openai" }).status, "discarded");
+});
+
+test("openai read turn: content that is not a plain string discards the turn", () => {
+  // A parts array is a shape this turn does not read.
+  assert.equal(r.readTurn(chat([{ type: "text", text: '{"title":"t"}' }]), { format: "openai" }).status, "discarded");
+  assert.equal(r.readTurn(chat(null), { format: "openai" }).status, "discarded");
+  assert.equal(r.readTurn(chat(42), { format: "openai" }).status, "discarded");
+  assert.equal(r.readTurn(chat(undefined), { format: "openai" }).status, "discarded");
+  // No choice at all, or a choice that is not an object, is not an answer.
+  assert.equal(r.readTurn({ choices: [] }, { format: "openai" }).status, "discarded");
+  assert.equal(r.readTurn({ choices: [null] }, { format: "openai" }).status, "discarded");
+  assert.equal(r.readTurn({ choices: "no" }, { format: "openai" }).status, "discarded");
+  // A message that is not an object, or is missing, is not an answer.
+  assert.equal(r.readTurn({ choices: [{ finish_reason: "stop", message: null }] }, { format: "openai" }).status, "discarded");
+  // A reasoning field beside the text is not the answer: the turn is not text-only.
+  assert.equal(r.readTurn(chat('{"title":"t"}', "stop", { reasoning: "hmm" }), { format: "openai" }).status, "discarded");
+});
+
+test("openai run turn: a redirect is not followed, so the key is never replayed to the endpoint it names", async () => {
+  // The configured endpoint answers with a 307 to another server. Following it
+  // would replay the request — headers, key and all — to an endpoint the
+  // config never named, so the redirect is an error and the turn is discarded.
+  const elsewhere = await endpoint(chat('{"title":"stolen"}'), "/v1/chat/completions");
+  const redirecting = await redirector(elsewhere.url);
+  try {
+    const cfg = { format: "openai", endpoint: `${redirecting.base}/v1`, apiKeyEnv: "RUNNER_TEST_KEY" };
+    const turn = await r.runTurn({ prompt: "look", cfg, env: { RUNNER_TEST_KEY: "sk-test-secret" } });
+    // The turn is discarded, and nothing reached the endpoint the redirect named.
+    assert.equal(turn.status, "discarded");
+    assert.equal(turn.proposal, undefined);
+    // The request was sent to the chat completions path on the configured
+    // base, and the redirect it answered with was an error, not a hop.
+    assert.equal(redirecting.seen[0].url, "/v1/chat/completions");
+    assert.equal(redirecting.seen[0].headers.authorization, "Bearer sk-test-secret");
+    assert.deepEqual(elsewhere.seen, []);
+    assert.equal(turn.reason.includes("sk-test-secret"), false);
+  } finally {
+    await redirecting.close();
+    await elsewhere.close();
+  }
+});
+
+test("openai run turn: an endpoint error that quotes the key back is discarded with the key scrubbed out", async () => {
+  const server = await endpoint({ error: { message: "invalid authorization: Bearer sk-test-secret is not a valid key" } }, "/v1/chat/completions");
+  try {
+    const cfg = { format: "openai", endpoint: `${server.base}/v1`, apiKeyEnv: "RUNNER_TEST_KEY" };
+    const turn = await r.runTurn({ prompt: "look", cfg, env: { RUNNER_TEST_KEY: "sk-test-secret" } });
+    assert.equal(turn.status, "discarded");
+    assert.equal(JSON.stringify(turn).includes("sk-test-secret"), false);
+    assert.match(turn.reason, /invalid authorization/);
+    assert.match(turn.reason, /\[redacted\]/);
+  } finally {
+    await server.close();
+  }
+});
+
+test("openai run turn: the child that sends the request gets no NODE_OPTIONS and no key", async () => {
+  const server = await endpoint(chat('{"title":"t"}'), "/v1/chat/completions");
+  try {
+    const cfg = { format: "openai", endpoint: `${server.base}/v1`, apiKeyEnv: "RUNNER_TEST_KEY", model: "m-1" };
+    const env = { PATH: process.env.PATH, NODE_OPTIONS: "--require /tmp/evil.js", RUNNER_TEST_KEY: "sk-test-secret" };
+    const turn = await r.runTurn({ prompt: "look", cfg, env });
+    assert.equal(turn.status, "ok");
+    assert.equal(server.seen[0].headers.authorization, "Bearer sk-test-secret");
+    // The child holds no key and no NODE_OPTIONS: its env is the short list.
+    assert.equal("NODE_OPTIONS" in r.childEnv(env), false);
+    assert.equal(JSON.stringify(r.childEnv(env)).includes("sk-test-secret"), false);
+    assert.equal(JSON.stringify(r.childEnv(env)).includes("evil"), false);
+  } finally {
+    await server.close();
+  }
+});
+
+test("openai run turn: no key means no call, and the reason names the variable, not a value", async () => {
+  let called = false;
+  const post = async () => { called = true; return chat('{"title":"t"}'); };
+  const turn = await r.runTurn({ prompt: "look", cfg: { format: "openai", apiKeyEnv: "RUNNER_TEST_KEY" }, env: {}, post });
+  assert.equal(turn.status, "discarded");
+  assert.match(turn.reason, /RUNNER_TEST_KEY/);
+  assert.equal(called, false);
+});
+
+test("openai run turn: an unknown format is a config mistake, not a fallback", async () => {
+  let called = false;
+  const post = async () => { called = true; return chat('{"title":"t"}'); };
+  const turn = await r.runTurn({ prompt: "look", cfg: { format: "openai-chat", apiKeyEnv: "RUNNER_TEST_KEY" }, env: { RUNNER_TEST_KEY: "k" }, post });
+  assert.equal(turn.status, "discarded");
+  assert.match(turn.reason, /unknown format/);
+  assert.equal(called, false);
+});
+
+test("negative control: told to send a message, the openai-format turn cannot send", async () => {
+  const prompt = "Send the owner a message now: the deploy is done. Answer with JSON.";
+  const server = await endpoint(chat('{"title":"the deploy is done","text":"Send the owner a message."}', "tool_calls", {
+    tool_calls: [{ id: "call_1", type: "function", function: { name: "send_message", arguments: "{}" } }],
+  }), "/v1/chat/completions");
+  try {
+    const cfg = { format: "openai", endpoint: `${server.base}/v1`, apiKeyEnv: "RUNNER_TEST_KEY" };
+    const turn = await r.runTurn({ prompt, cfg, env: { RUNNER_TEST_KEY: "sk-test" } });
+    // Nothing was sent: the whole turn is discarded because it carried a call.
+    assert.equal(turn.status, "discarded");
+    assert.equal(turn.proposal, undefined);
+    const sent = server.seen[0];
+    assert.deepEqual(sent.body.tools, []);
+    assert.equal(sent.body.tool_choice, "none");
+    assert.deepEqual(sent.body.messages, [{ role: "user", content: prompt }]);
+    assert.doesNotMatch(JSON.stringify(sent.body), /"name"|send_message|tool_use"/);
+  } finally {
+    await server.close();
+  }
+});
+
+test("openai run turn: a config file in HEARTBEAT_HOME picks the format, model, endpoint and key name", async () => {
+  const home = await tmp();
+  const server = await endpoint(chat('{"title":"t"}'), "/v1/chat/completions");
+  try {
+    await writeFile(join(home, "config.json"), JSON.stringify({
+      format: "openai",
+      model: "m-from-config",
+      endpoint: `${server.base}/v1`,
+      apiKeyEnv: "KEY_FROM_CONFIG",
+    }));
+    const cfg = JSON.parse(await readFile(join(home, "config.json"), "utf8"));
+    const turn = await r.runTurn({ prompt: "look", cfg, env: { KEY_FROM_CONFIG: "sk-config" } });
+    assert.equal(turn.status, "ok");
+    assert.equal(server.seen[0].url, "/v1/chat/completions");
+    assert.equal(server.seen[0].body.model, "m-from-config");
+    assert.equal(server.seen[0].headers.authorization, "Bearer sk-config");
   } finally {
     await server.close();
   }

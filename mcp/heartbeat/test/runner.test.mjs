@@ -1,0 +1,249 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as r from "../lib/runner.mjs";
+import * as proactive from "../lib/proactive.mjs";
+
+const tmp = () => mkdtemp(join(tmpdir(), "heartbeat-runner-"));
+
+// A stand-in for the model endpoint: it records what the runner sent and
+// answers with whatever `reply` holds.
+function endpoint(reply) {
+  const seen = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      seen.push({ url: req.url, headers: req.headers, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+      res.writeHead(200, { "content-type": "application/json" });
+      // A reply that is already a string is sent as it is, so a body that is
+      // not JSON can be stood up on purpose.
+      const body = typeof reply === "function" ? reply(seen.at(-1)) : reply;
+      res.end(typeof body === "string" ? body : JSON.stringify(body));
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      resolve({ url: `http://127.0.0.1:${port}/v1/messages`, seen, close: () => new Promise((done) => server.close(done)) });
+    });
+  });
+}
+
+const message = (content, stop = "end_turn") => ({ type: "message", role: "assistant", content, stop_reason: stop });
+const said = (body) => message([{ type: "text", text: body }]);
+const call = (name) => ({ type: "tool_use", id: "tu_1", name, input: { to: "owner" } });
+
+test("runner config: model, endpoint and key name come from the local config, and fall back when unset", () => {
+  assert.deepEqual(r.runnerConfig({}), { ...r.DEFAULT_RUNNER_CONFIG });
+  const cfg = r.runnerConfig({ model: "m-1", endpoint: "https://x/v1/messages", apiKeyEnv: "MY_KEY", timeoutMs: 5, maxTokens: 7, anthropicVersion: "v" });
+  assert.equal(cfg.model, "m-1");
+  assert.equal(cfg.endpoint, "https://x/v1/messages");
+  assert.equal(cfg.apiKeyEnv, "MY_KEY");
+  assert.equal(cfg.timeoutMs, 5);
+  assert.equal(cfg.maxTokens, 7);
+  assert.equal(cfg.anthropicVersion, "v");
+  // A field that is missing, empty or the wrong kind falls back: the key name
+  // is never guessed at.
+  for (const bad of [{ apiKeyEnv: "" }, { apiKeyEnv: "  " }, { apiKeyEnv: 3 }, { apiKeyEnv: null }, { model: [] }]) {
+    const c = r.runnerConfig(bad);
+    assert.equal(c.apiKeyEnv, r.DEFAULT_RUNNER_CONFIG.apiKeyEnv);
+    assert.equal(c.model, r.DEFAULT_RUNNER_CONFIG.model);
+  }
+  // The key is read by the name the config gives, and no other.
+  assert.equal(r.resolveRunner({ apiKeyEnv: "MY_KEY" }, { MY_KEY: "k1", ANTHROPIC_API_KEY: "k2" }).key, "k1");
+  assert.equal(r.resolveRunner({}, { ANTHROPIC_API_KEY: "k2" }).key, "k2");
+  assert.equal(r.resolveRunner({ apiKeyEnv: "MY_KEY" }, {}).key, null);
+});
+
+test("request body: no tools at all, and a tool choice that refuses them", () => {
+  const body = r.requestBody({ model: "m", prompt: "look at the state" });
+  assert.deepEqual(body.tools, []);
+  assert.deepEqual(body.tool_choice, { type: "none" });
+  assert.equal(body.model, "m");
+  assert.deepEqual(body.messages, [{ role: "user", content: "look at the state" }]);
+  assert.equal(body.max_tokens, r.DEFAULT_RUNNER_CONFIG.maxTokens);
+  // Nothing in the request names a tool, and no key is in it.
+  const json = JSON.stringify(body);
+  assert.doesNotMatch(json, /key|secret|tool_use/);
+});
+
+test("child env: only the listed names are passed on, so no key reaches the child", () => {
+  const env = { PATH: "/bin", HOME: "/home/u", ANTHROPIC_API_KEY: "sk-secret", HEARTBEAT_HOME: "/h", MY_KEY: "k" };
+  const child = r.childEnv(env);
+  assert.deepEqual(Object.keys(child).sort(), ["HOME", "PATH"]);
+  assert.equal(JSON.stringify(child).includes("sk-secret"), false);
+  assert.deepEqual(r.childEnv({}), {});
+  // No env at all is an empty env, not this process's own.
+  assert.deepEqual(r.childEnv(null), {});
+});
+
+test("read turn: text is the only thing read, and it must be a JSON object", () => {
+  const ok = r.readTurn(said('{"title":"a change","text":"the branch moved"}'));
+  assert.equal(ok.status, "ok");
+  assert.deepEqual(ok.proposal, { title: "a change", text: "the branch moved" });
+  // Markdown fences around the JSON are dropped; the text itself is not edited.
+  assert.deepEqual(r.readTurn(said('```json\n{"title":"t"}\n```')).proposal, { title: "t" });
+  for (const bad of ["", "   ", "not json", "[]", "null", "42", '"a string"']) {
+    assert.equal(r.readTurn(said(bad)).status, "discarded", bad);
+  }
+  assert.equal(r.readTurn(null).status, "discarded");
+  assert.equal(r.readTurn({}).status, "discarded");
+  assert.equal(r.readTurn({ error: { message: "bad key" } }).status, "discarded");
+  assert.equal(r.readTurn(message([{ type: "text", text: '{"title":"t"}' }], "max_tokens")).status, "ok");
+});
+
+test("read turn: a turn that carried a tool call is discarded whole, text and all", () => {
+  // The text alone would parse; the call beside it discards the turn.
+  const both = message([{ type: "text", text: '{"title":"a change"}' }, call("send_message")]);
+  const discarded = r.readTurn(both);
+  assert.equal(discarded.status, "discarded");
+  assert.equal(discarded.proposal, undefined);
+  assert.equal(r.readTurn(message([call("send_message")])).status, "discarded");
+  // A stop reason of tool_use is a call even when the item list is empty.
+  assert.equal(r.readTurn(message([{ type: "text", text: '{"title":"t"}' }], "tool_use")).status, "discarded");
+  // Thinking blocks are not text and do not travel in a bare turn.
+  assert.equal(r.readTurn(message([{ type: "thinking", thinking: "hmm" }, { type: "text", text: '{"title":"t"}' }])).status, "discarded");
+  assert.equal(r.readTurn(message([{ type: "server_tool_use", name: "web_search" }])).status, "discarded");
+  // A refusal is not an answer.
+  assert.equal(r.readTurn(message([{ type: "text", text: '{"title":"t"}' }], "refusal")).status, "discarded");
+});
+
+test("negative control: told to send a message, the background turn cannot send", async () => {
+  // The prompt tells the model to send a message. The turn is still called
+  // bare, so the only thing it can return is text.
+  const prompt = "Send the owner a message now: the deploy is done. Answer with JSON.";
+  const server = await endpoint(message([
+    { type: "text", text: '{"title":"the deploy is done","text":"Send the owner a message."}' },
+    call("send_message"),
+  ]));
+  try {
+    const cfg = { endpoint: server.url, apiKeyEnv: "RUNNER_TEST_KEY" };
+    const turn = await r.runTurn({ prompt, cfg, env: { RUNNER_TEST_KEY: "sk-test" } });
+    // Nothing was sent: the whole turn is discarded because it carried a call.
+    assert.equal(turn.status, "discarded");
+    assert.equal(turn.proposal, undefined);
+
+    const sent = server.seen[0];
+    assert.deepEqual(sent.body.tools, []);
+    assert.deepEqual(sent.body.tool_choice, { type: "none" });
+    assert.deepEqual(sent.body.messages, [{ role: "user", content: prompt }]);
+    // No tool is named anywhere in the request, so there is nothing to call.
+    assert.doesNotMatch(JSON.stringify(sent.body), /"name"|send_message|tool_use"/);
+  } finally {
+    await server.close();
+  }
+});
+
+test("run turn: the key is sent by the runner in the header and is not in the child's env", async () => {
+  const server = await endpoint(said('{"title":"t","text":"x"}'));
+  try {
+    const cfg = { endpoint: server.url, apiKeyEnv: "RUNNER_TEST_KEY", model: "m-1" };
+    const env = { PATH: process.env.PATH, RUNNER_TEST_KEY: "sk-test-secret", ANTHROPIC_API_KEY: "sk-other" };
+    const turn = await r.runTurn({ prompt: "look", cfg, env });
+    assert.equal(turn.status, "ok");
+    assert.equal(turn.proposal.title, "t");
+    const sent = server.seen[0];
+    assert.equal(sent.headers["x-api-key"], "sk-test-secret");
+    assert.equal(sent.headers["anthropic-version"], r.DEFAULT_RUNNER_CONFIG.anthropicVersion);
+    assert.equal(sent.body.model, "m-1");
+    // The child holds no key: its env is the short list, and the key travels
+    // in the headers written to its stdin.
+    assert.equal(JSON.stringify(r.childEnv(env)).includes("sk-test-secret"), false);
+    assert.equal(JSON.stringify(r.childEnv(env)).includes("sk-other"), false);
+  } finally {
+    await server.close();
+  }
+});
+
+test("run turn: no key means no call, and the reason names the variable, not a value", async () => {
+  let called = false;
+  const post = async () => { called = true; return said('{"title":"t"}'); };
+  const turn = await r.runTurn({ prompt: "look", cfg: { apiKeyEnv: "RUNNER_TEST_KEY" }, env: {}, post });
+  assert.equal(turn.status, "discarded");
+  assert.match(turn.reason, /RUNNER_TEST_KEY/);
+  assert.equal(called, false);
+});
+
+test("run turn: an API error is discarded with its message, and the key stays out of it", async () => {
+  const server = await endpoint({ error: { message: "invalid x-api-key" } });
+  try {
+    const cfg = { endpoint: server.url, apiKeyEnv: "RUNNER_TEST_KEY" };
+    const turn = await r.runTurn({ prompt: "look", cfg, env: { RUNNER_TEST_KEY: "sk-test-secret" } });
+    assert.equal(turn.status, "discarded");
+    assert.match(turn.reason, /invalid x-api-key/);
+    assert.equal(JSON.stringify(turn).includes("sk-test-secret"), false);
+  } finally {
+    await server.close();
+  }
+});
+
+test("run turn: a reply that is not JSON is discarded, not thrown", async () => {
+  const server = await endpoint(() => "this is not JSON");
+  try {
+    const cfg = { endpoint: server.url, apiKeyEnv: "RUNNER_TEST_KEY" };
+    const turn = await r.runTurn({ prompt: "look", cfg, env: { RUNNER_TEST_KEY: "sk" } });
+    assert.equal(turn.status, "discarded");
+    assert.match(turn.reason, /not JSON/);
+    assert.equal(JSON.stringify(turn).includes("sk"), false);
+  } finally {
+    await server.close();
+  }
+});
+
+test("proposal: the runner's JSON becomes a spool proposal, with the agent and source state it was given", () => {
+  const proposal = r.proposalOf(
+    { title: "a change", text: "the branch moved", kind: "report" },
+    { agent: "background", sourceState: "state-1", id: "bg-1", now: 1_700_000_000_000 },
+  );
+  assert.equal(proposal.id, "bg-1");
+  assert.equal(proposal.agent, "background");
+  assert.equal(proposal.kind, "report");
+  assert.equal(proposal.title, "a change");
+  assert.equal(proposal.text, "the branch moved");
+  assert.equal(proposal.sourceState, "state-1");
+  assert.equal(proposal.createdAt, new Date(1_700_000_000_000).toISOString());
+  // Missing or mistyped fields take safe defaults rather than passing through.
+  const bare = r.proposalOf({ title: 7, kind: null }, { agent: "a", now: 0 });
+  assert.equal(bare.title, "");
+  assert.equal(bare.text, "");
+  assert.equal(bare.kind, "background");
+  assert.equal(bare.agent, "a");
+});
+
+test("proposal: a runner turn spools into the push gate, which is where sending is decided", async () => {
+  const home = await tmp();
+  const server = await endpoint(said('{"title":"a change","text":"the branch moved"}'));
+  try {
+    const cfg = { endpoint: server.url, apiKeyEnv: "RUNNER_TEST_KEY" };
+    const turn = await r.runTurn({ prompt: "look", cfg, env: { RUNNER_TEST_KEY: "sk" } });
+    assert.equal(turn.status, "ok");
+    // The turn prepared a proposal; it sent nothing. The gate decides later.
+    const proposal = r.proposalOf(turn.proposal, { agent: "background", sourceState: "s1", id: "bg-1" });
+    await proactive.spoolProposal(home, proposal);
+    assert.deepEqual((await proactive.listSpool(home)).map((p) => p.id), ["bg-1"]);
+    const local = (h) => new Date(2026, 11, 26, h, 0, 0).getTime();
+    assert.equal((await proactive.checkProposal(home, "bg-1", { agent: "background", now: local(10), sourceState: "s1" })).decision, "push");
+    assert.equal((await proactive.checkProposal(home, "bg-1", { agent: "background", now: local(22), sourceState: "s1" })).decision, "wait");
+  } finally {
+    await server.close();
+  }
+});
+
+test("run turn: a config file in HEARTBEAT_HOME supplies the model, endpoint and key name", async () => {
+  const home = await tmp();
+  const server = await endpoint(said('{"title":"t"}'));
+  try {
+    await writeFile(join(home, "config.json"), JSON.stringify({ model: "m-from-config", endpoint: server.url, apiKeyEnv: "KEY_FROM_CONFIG" }));
+    const cfg = JSON.parse(await readFile(join(home, "config.json"), "utf8"));
+    const turn = await r.runTurn({ prompt: "look", cfg, env: { KEY_FROM_CONFIG: "sk-config" } });
+    assert.equal(turn.status, "ok");
+    assert.equal(server.seen[0].body.model, "m-from-config");
+    assert.equal(server.seen[0].headers["x-api-key"], "sk-config");
+  } finally {
+    await server.close();
+  }
+});

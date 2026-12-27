@@ -1,7 +1,7 @@
 // Negative control for proactive-laws.mjs. Every law is run against a real
-// rule from lib/proactive.mjs, but with one deliberately wrong rule swapped in
-// for the function that law is about. These tests MUST fail when run — a
-// passing run would mean the law does not actually bind. Run with:
+// rule from lib/proactive-rules.mjs, but with one deliberately wrong rule
+// swapped in for the function that law is about. These tests MUST fail when
+// run — a passing run would mean the law does not actually bind. Run with:
 //   node --test test/proactive-laws-broken.mjs
 // and expect a non-zero exit.
 //
@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as p from "../lib/proactive.mjs";
+import { rules as p } from "../lib/proactive-rules.mjs";
 
 const tmp = () => mkdtemp(join(tmpdir(), "heartbeat-broken-"));
 // The host's own clock is what the gate reads when no timeZone is given.
@@ -75,4 +75,53 @@ test("BROKEN dup law: the fact key does not separate two different facts", () =>
   const b = p.factKeyOf({ agent: "a", kind: "report", title: "two", sourceState: "s" });
   // Wrong rule: one key for everything, so the second fact would be refused.
   assert.equal(a, b);
+});
+
+// ---- the wrong rules for the wait, look and once laws ---------------------
+
+// Wrong wait rule: compares only the last ledger entry, so two held
+// proposals checked in turn record a wait on every check (#18).
+const lastEntryOnly = (ledger, id) => {
+  const last = ledger[ledger.length - 1];
+  return !last || last.id !== id || last.decision !== "wait";
+};
+// Wrong fingerprint: insertion order counts, so the same state in another key
+// order looks changed (#19).
+const orderSensitive = (state) => JSON.stringify(state ?? null);
+// Wrong look: read, compare and record as separate steps, so two looks at the
+// same state can both report a change (#21).
+const readThenRecord = async (home, state) => {
+  const fingerprint = p.stateFingerprint(state);
+  const last = await p.readLastLook(home);
+  const unchanged = last?.fingerprint === fingerprint;
+  if (!unchanged) await p.recordLook(home, fingerprint);
+  return { fingerprint, unchanged };
+};
+
+test("BROKEN wait law: a last-entry-only wait check appends on every check", async () => {
+  const home = await tmp();
+  const ledger = [];
+  for (let round = 0; round < 4; round++) {
+    for (const id of ["p1", "p2"]) {
+      if (lastEntryOnly(ledger, id)) ledger.push({ id, decision: "wait" });
+    }
+  }
+  // The wrong rule records 8 waits; the law says 2. Asserting the law's
+  // number against the wrong rule must fail.
+  assert.equal(ledger.length, 2);
+});
+
+test("BROKEN look law: an order-sensitive fingerprint calls the same state changed", () => {
+  // The wrong rule hashes insertion order, so these differ; the law says they
+  // are the same state.
+  assert.equal(orderSensitive({ a: 1, b: 2 }), orderSensitive({ b: 2, a: 1 }));
+});
+
+test("BROKEN once law: two parallel looks with the old read-then-record both report a change", async () => {
+  const home = await tmp();
+  const state = { openPrs: [{ number: 1, head: "abc" }] };
+  const results = await Promise.all(Array.from({ length: 8 }, () => readThenRecord(home, state)));
+  // The law says exactly one of eight reports a change; the wrong shape
+  // reports eight, so this assertion fails.
+  assert.equal(results.filter((r) => r.unchanged === false).length, 1);
 });

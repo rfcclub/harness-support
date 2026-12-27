@@ -244,6 +244,11 @@ test("run turn: a redirect is not followed, so the key is never replayed to the 
     // The turn is discarded, and nothing reached the endpoint the redirect named.
     assert.equal(turn.status, "discarded");
     assert.equal(turn.proposal, undefined);
+    // The redirecting server got the one request that was sent: the refusal
+    // was of the redirect, not of a request that never left the runner.
+    assert.equal(redirecting.seen.length, 1);
+    assert.equal(redirecting.seen[0].url, "/v1/messages");
+    assert.equal(redirecting.seen[0].headers["x-api-key"], "sk-test-secret");
     assert.deepEqual(elsewhere.seen, []);
     assert.equal(turn.reason.includes("sk-test-secret"), false);
   } finally {
@@ -544,6 +549,7 @@ test("openai run turn: a redirect is not followed, so the key is never replayed 
     assert.equal(turn.proposal, undefined);
     // The request was sent to the chat completions path on the configured
     // base, and the redirect it answered with was an error, not a hop.
+    assert.equal(redirecting.seen.length, 1);
     assert.equal(redirecting.seen[0].url, "/v1/chat/completions");
     assert.equal(redirecting.seen[0].headers.authorization, "Bearer sk-test-secret");
     assert.deepEqual(elsewhere.seen, []);

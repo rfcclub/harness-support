@@ -387,16 +387,25 @@ export async function runTurn({ prompt, cfg, env = process.env, post = postJson 
   return readTurn(response, { key: settings.key, format: settings.format });
 }
 
-/** The proposal the runner's JSON names, as the spool wants it. */
+/**
+ * The proposal the runner's JSON names, as the spool wants it.
+ *
+ * The source state is the one the code read: a caller that passes one keeps
+ * it, because the push gate compares the spooled state with the state read
+ * again before a push. The model's own sourceState is used only when the
+ * caller passes none.
+ */
 export function proposalOf(parsed, { agent = "background", sourceState, id, now = Date.now() } = {}) {
   const at = new Date(now).toISOString();
+  const callerState = typeof sourceState === "string" && sourceState !== "" ? sourceState : undefined;
+  const modelState = typeof parsed.sourceState === "string" ? parsed.sourceState : undefined;
   return {
     id: id ?? `bg-${now.toString(36)}`,
     agent,
     kind: typeof parsed.kind === "string" ? parsed.kind : "background",
     title: typeof parsed.title === "string" ? parsed.title : "",
     text: typeof parsed.text === "string" ? parsed.text : "",
-    sourceState: typeof parsed.sourceState === "string" ? parsed.sourceState : sourceState,
+    sourceState: callerState ?? modelState,
     createdAt: at,
   };
 }

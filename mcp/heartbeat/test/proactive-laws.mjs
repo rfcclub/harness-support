@@ -1,9 +1,16 @@
-// Laws for the hour, claim and duplicate rules (gdp-wired: run against the
-// real functions exported by lib/proactive.mjs, not a copy).
+// Laws for the hour, claim, duplicate, wait, look and look-once rules.
+//
+// Every rule below is read from lib/proactive-rules.mjs, the object a property
+// checker imports: it re-exports the very functions the spool calls, so a law
+// that passes here is a law about what actually runs, and a rule that is
+// renamed or dropped there fails here rather than drifting.
 //
 //   hour law   - a push never happens outside the allowed window; inside it does.
 //   claim law  - one claim per proposal id, one per fact key, own work only.
 //   dup law    - the same fact is pushed at most once, whatever its id.
+//   wait law   - a held proposal is recorded once, however many checks run.
+//   look law   - equal state means no model call, whatever order its keys came in.
+//   once law   - two looks on the same state cannot both report a change.
 //
 // The matching -broken.mjs control calls a deliberately wrong rule and must
 // fail, so a pass here means the law actually binds.
@@ -12,7 +19,7 @@ import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as p from "../lib/proactive.mjs";
+import { rules as p } from "../lib/proactive-rules.mjs";
 
 const tmp = () => mkdtemp(join(tmpdir(), "heartbeat-laws-"));
 
@@ -71,6 +78,24 @@ test("hour law: outside hours a spooled proposal is held, not removed", async ()
   await p.checkProposal(home, "p1", { agent: "a", now: local(22, 1) });
   const waits = (await p.readLedger(home)).filter((e) => e.decision === "wait");
   assert.equal(waits.length, 1);
+});
+
+test("wait law: two held proposals checked in turn record one wait each", async () => {
+  // The reproduction in #18: p1, p2, p1, p2, ... four rounds outside the
+  // allowed hours. Looking only at the last ledger entry appends on every
+  // check, because the last entry is always the other proposal.
+  const home = await tmp();
+  await p.spoolProposal(home, { id: "p1", agent: "a", title: "one", sourceState: "s" });
+  await p.spoolProposal(home, { id: "p2", agent: "a", title: "two", sourceState: "s" });
+  for (let round = 0; round < 4; round++) {
+    assert.equal((await p.checkProposal(home, "p1", { agent: "a", now: local(22, round) })).decision, "wait");
+    assert.equal((await p.checkProposal(home, "p2", { agent: "a", now: local(22, round) })).decision, "wait");
+  }
+  const waits = (await p.readLedger(home)).filter((e) => e.decision === "wait");
+  assert.equal(waits.length, 2);
+  assert.deepEqual(waits.map((w) => w.id).sort(), ["p1", "p2"]);
+  // Both are still held, not removed.
+  assert.deepEqual((await p.listSpool(home)).map((i) => i.id).sort(), ["p1", "p2"]);
 });
 
 // ---- claim law ------------------------------------------------------------
@@ -153,4 +178,51 @@ test("dup law: the fact key is stable across equal proposals and differs on any 
   const c = p.factKeyOf({ agent: "a", kind: "report", title: "t", sourceState: "s2" });
   assert.equal(a, b);
   assert.notEqual(a, c);
+});
+
+// ---- look law -------------------------------------------------------------
+
+test("look law: the same state in another key order is the same fingerprint", () => {
+  // #19: the fingerprint hashed JSON.stringify, which keeps insertion order,
+  // so a collector that built the same state another way looked changed.
+  const a = p.stateFingerprint({ a: 1, b: 2 });
+  const b = p.stateFingerprint({ b: 2, a: 1 });
+  assert.equal(a, b);
+  // Nested objects, and objects inside arrays, sort the same way.
+  const nested = p.stateFingerprint({ openPrs: [{ head: "abc", number: 1 }], queue: { due: 2, held: 1 } });
+  const nestedOther = p.stateFingerprint({ queue: { held: 1, due: 2 }, openPrs: [{ number: 1, head: "abc" }] });
+  assert.equal(nested, nestedOther);
+  // A list's order is still part of the state: reordering a list is a change.
+  assert.notEqual(p.stateFingerprint({ xs: [1, 2] }), p.stateFingerprint({ xs: [2, 1] }));
+  // A different value is still a different state.
+  assert.notEqual(p.stateFingerprint({ a: 1, b: 2 }), p.stateFingerprint({ a: 1, b: 3 }));
+});
+
+test("look law: a look whose state did not move does not record again", async () => {
+  const home = await tmp();
+  const state = { openPrs: [{ number: 1, head: "abc" }] };
+  const first = await p.lookOnce(home, state);
+  assert.equal(first.unchanged, false);
+  const second = await p.lookOnce(home, { openPrs: [{ head: "abc", number: 1 }] });
+  assert.equal(second.unchanged, true);
+  assert.equal(second.fingerprint, first.fingerprint);
+  const moved = await p.lookOnce(home, { openPrs: [{ number: 1, head: "def" }] });
+  assert.equal(moved.unchanged, false);
+  assert.notEqual(moved.fingerprint, first.fingerprint);
+});
+
+// ---- once law -------------------------------------------------------------
+
+test("once law: two looks at the same state in parallel report one change, not two", async () => {
+  // #21: readLastLook and recordLook were separate, so two looks that ran at
+  // the same time could both read the old fingerprint and both call the model.
+  // lookOnce does the read, the compare and the record as one locked step.
+  const home = await tmp();
+  const state = { openPrs: [{ number: 1, head: "abc" }] };
+  const results = await Promise.all(Array.from({ length: 8 }, () => p.lookOnce(home, state)));
+  assert.equal(results.filter((r) => r.unchanged === false).length, 1);
+  assert.equal(results.filter((r) => r.unchanged === true).length, 7);
+  // One fingerprint recorded, and it is the one the look reported.
+  const saved = await p.readLastLook(home);
+  assert.equal(saved.fingerprint, results[0].fingerprint);
 });

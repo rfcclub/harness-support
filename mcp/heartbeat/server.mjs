@@ -137,11 +137,10 @@ const tools = {
       required: ["state"],
     },
     run: async ({ state }) => {
-      const fingerprint = proactive.stateFingerprint(state);
-      const last = await proactive.readLastLook(home);
-      const unchanged = last?.fingerprint === fingerprint;
-      if (!unchanged) await proactive.recordLook(home, fingerprint);
-      return text({ fingerprint, unchanged });
+      // One operation under the shared lock: read, compare and record, so two
+      // looks that run at the same time cannot both report a change for the
+      // same state.
+      return text(await proactive.lookOnce(home, state));
     },
   },
   proactive_spool: {

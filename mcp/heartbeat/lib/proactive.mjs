@@ -224,11 +224,12 @@ export async function checkProposal(home, id, context = {}) {
       await removeProposal(home, id);
       await appendLedgerLocked(home, { id, factKey: proposal.factKey ?? factKeyOf(proposal), agent, decision, at: new Date(context.now ?? Date.now()).toISOString() });
     } else if (decision === "wait") {
-      // A held proposal stays in the spool; the wait is recorded once so a
-      // repeated check at the same minute does not flood the ledger.
-      const ledgerNow = await readLedger(home);
-      const last = ledgerNow[ledgerNow.length - 1];
-      if (!last || last.id !== id || last.decision !== "wait") {
+      // A held proposal stays in the spool, and its wait is recorded once: a
+      // check that finds a wait already in the ledger for this id adds
+      // nothing. Looking only at the last entry is not enough: with two held
+      // proposals checked in turn the last entry is always the other one, so
+      // every check would append.
+      if (!ledger.some((e) => e?.id === id && e?.decision === "wait")) {
         await appendLedgerLocked(home, { id, factKey: proposal.factKey ?? factKeyOf(proposal), agent, decision: "wait", at: new Date(context.now ?? Date.now()).toISOString() });
       }
     }
@@ -253,19 +254,53 @@ export async function markPushed(home, id, context = {}) {
   });
 }
 
+// The state as JSON with every object's keys sorted, recursively, so two
+// states that hold the same values in another order read alike. Arrays keep
+// their order: a list's order is part of the state it describes.
+function sortedJson(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value ?? null);
+  if (Array.isArray(value)) return `[${value.map(sortedJson).join(",")}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${sortedJson(value[k])}`).join(",")}}`;
+}
+
 /**
  * Whether the source state is unchanged since the last look. Returns the
  * fingerprint of the collected state; equal fingerprints mean no model call.
+ * The hash is over the keys in sorted order, so a collector that builds the
+ * same state in another order is not a change.
  */
 export function stateFingerprint(state) {
-  return createHash("sha256").update(JSON.stringify(state ?? null)).digest("hex").slice(0, 16);
+  return createHash("sha256").update(sortedJson(state ?? null)).digest("hex").slice(0, 16);
 }
 
 export async function readLastLook(home) {
   return readJson(join(home, "look.json"), null);
 }
 
-export async function recordLook(home, fingerprint, now = Date.now()) {
-  await withLock(home, () => writeJsonAtomic(join(home, "look.json"), { fingerprint, at: new Date(now).toISOString() }));
+/** Records a look's fingerprint. The caller holds the shared lock. */
+async function recordLookLocked(home, fingerprint, now = Date.now()) {
+  await writeJsonAtomic(join(home, "look.json"), { fingerprint, at: new Date(now).toISOString() });
   return fingerprint;
+}
+
+export async function recordLook(home, fingerprint, now = Date.now()) {
+  return withLock(home, () => recordLookLocked(home, fingerprint, now));
+}
+
+/**
+ * The look in one operation: fingerprint the collected state, compare it with
+ * the last look and record it when it moved, all under the shared lock. Two
+ * looks that run at the same time therefore cannot both read the old
+ * fingerprint and both report a change; the second sees the first's record.
+ * Returns { fingerprint, unchanged }.
+ */
+export async function lookOnce(home, state, now = Date.now()) {
+  const fingerprint = stateFingerprint(state);
+  return withLock(home, async () => {
+    const last = await readLastLook(home);
+    const unchanged = last?.fingerprint === fingerprint;
+    if (!unchanged) await recordLookLocked(home, fingerprint, now);
+    return { fingerprint, unchanged };
+  });
 }

@@ -31,7 +31,10 @@ reach the main session. The rules live in `lib/proactive.mjs`:
 - **Allowed hours** (default 09:00–21:30, read off the local clock). Outside
   them a proposal `wait`s; a window whose end is before its start wraps
   midnight. A caller that means another zone passes `timeZone`; with none, the
-  owner's own clock is what counts.
+  owner's own clock is what counts. A held proposal is recorded once, however
+  many checks it sees: the ledger is searched for a wait for that id, not only
+  its last entry, so two held proposals checked in turn do not append on every
+  check.
 - **Gate**: an expired proposal or one whose source state changed since it was
   prepared `expire`s; an already-handled one is `drop`ped.
 - **Claim**: one claim per proposal id, the same fact pushed once, and an
@@ -40,8 +43,11 @@ reach the main session. The rules live in `lib/proactive.mjs`:
   the proposal and its fact: a refusal (another agent's work, a fact already
   pushed) is reported and nothing is removed or recorded, so one agent's check
   can never delete another's proposal or spend its fact.
-- **Look fingerprint**: the collected state is hashed (`look.json`); equal
-  fingerprints mean no model call.
+- **Look fingerprint**: the collected state is hashed (`look.json`) with its
+  object keys sorted, so the same state built in another order is the same
+  fingerprint; equal fingerprints mean no model call. The read, the compare and
+  the record are one step under the shared lock (`lookOnce`), so two looks that
+  run at the same time cannot both report a change for the same state.
 
 ## Background runner
 

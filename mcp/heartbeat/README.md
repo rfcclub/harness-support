@@ -43,13 +43,32 @@ reach the main session. The rules live in `lib/proactive.mjs`:
 - **Look fingerprint**: the collected state is hashed (`look.json`); equal
   fingerprints mean no model call.
 
+## Background runner
+
+The background turn itself lives in `lib/runner.mjs`: one bare model call
+that only prepares a proposal.
+
+- **No tools**: the request is sent with `tools: []` and `tool_choice:
+  { type: "none" }`, so the turn cannot send a message, write a file or reach
+  any other tool. Told to send a message, the turn still has nothing to send
+  with.
+- **Text only**: the reply's text is parsed as JSON. A turn that carried a
+  tool call, a thinking block or an unfinished stop reason is discarded whole,
+  as is text that is not a JSON object — what a turn says beside a call cannot
+  be trusted to be all it did.
+- **The key stays with the runner**: the model, the endpoint and the *name* of
+  the environment variable holding the key come from `config.json`
+  (`model`, `endpoint`, `apiKeyEnv`). The key is read from that variable
+  and put in the request header; the child that sends the request gets an
+  environment built from a short list, so no key is ever handed to it.
+
 ## Configuration
 
 Everything lives under `HEARTBEAT_HOME` (default `~/.heartbeat`). Nothing in this folder is committed.
 
 - `config.json` (all fields optional):
   ```json
-  { "enabled": true, "intervalMinutes": 60, "startDelayMinutes": 5, "promptFile": "<path>", "onlyIn": ["<project dir>"] }
+  { "enabled": true, "intervalMinutes": 60, "startDelayMinutes": 5, "promptFile": "<path>", "onlyIn": ["<project dir>"], "model": "<model>", "endpoint": "<url>", "apiKeyEnv": "<VAR NAME>" }
   ```
   `onlyIn` limits ticking to hosts started in those directories (or below them); without it every host ticks.
 - `prompt.md`: the tick prompt. Without it a generic English prompt is used. Keep your own prompt here, outside any repository.

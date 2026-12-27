@@ -75,6 +75,10 @@ that only prepares a proposal.
   request gets an environment built from a short list (no key, no
   `NODE_OPTIONS`), and a redirect is an error rather than a hop, so the key is
   never replayed to an endpoint the config never named.
+- **No cross-provider default**: the defaults for `endpoint` and `apiKeyEnv`
+  are Anthropic's. On the OpenAI-compatible format they are not filled in: a
+  config that names neither sends nothing and discards the turn, so one
+  provider's key never reaches another provider's host.
 
 ## Configuration
 
@@ -87,6 +91,10 @@ Everything lives under `HEARTBEAT_HOME` (default `~/.heartbeat`). Nothing in thi
   `onlyIn` limits ticking to hosts started in those directories (or below them); without it every host ticks.
   `format` is `"anthropic"` (the default) or `"openai"`; for `"openai"` the
   `endpoint` is the base URL and `/chat/completions` is added by the runner.
+  On `"openai"` both `endpoint` and `apiKeyEnv` must be declared: they have no
+  Anthropic default there, because that default would send the Anthropic key
+  to a third-party host, or another provider's key to Anthropic. A config
+  that leaves either out discards the turn before anything is sent.
 - `prompt.md`: the tick prompt. Without it a generic English prompt is used. Keep your own prompt here, outside any repository.
 - `state.json`, `queue.json`, `logs/YYYY/MM/YYYY-MM-DD.md`: written by the server.
 

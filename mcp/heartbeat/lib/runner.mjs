@@ -43,6 +43,14 @@ const text = (value) => (typeof value === "string" && value.trim() ? value.trim(
  * environment variable holding the key, all from the local config. A field
  * that is missing or not a non-empty string falls back to the default, so the
  * runner never reads a key it was not told the name of.
+ *
+ * The defaults are Anthropic's: the endpoint and the key name belong to that
+ * provider. A config that picks the OpenAI-compatible format is pointing at
+ * some other host, and there the defaults would be a lie — the Anthropic
+ * endpoint would get another provider's key, and the Anthropic key would go
+ * to a third-party host. So on that format `endpoint` and `apiKeyEnv` are
+ * left as they were found (null when unset) rather than filled in, and
+ * `runTurn` refuses the turn before it sends anything.
  */
 export function runnerConfig(cfg = {}) {
   const c = cfg && typeof cfg === "object" && !Array.isArray(cfg) ? cfg : {};
@@ -50,22 +58,46 @@ export function runnerConfig(cfg = {}) {
     const n = Number(value);
     return Number.isFinite(n) && n > 0 ? n : fallback;
   };
+  const format = text(c.format) ?? DEFAULT_RUNNER_CONFIG.format;
+  // The OpenAI-compatible format is a different provider: the Anthropic
+  // defaults are not a fallback there.
+  const openai = format === "openai";
+  const endpoint = text(c.endpoint);
+  const apiKeyEnv = text(c.apiKeyEnv);
   return {
     model: text(c.model) ?? DEFAULT_RUNNER_CONFIG.model,
-    endpoint: text(c.endpoint) ?? DEFAULT_RUNNER_CONFIG.endpoint,
-    apiKeyEnv: text(c.apiKeyEnv) ?? DEFAULT_RUNNER_CONFIG.apiKeyEnv,
+    endpoint: endpoint ?? (openai ? null : DEFAULT_RUNNER_CONFIG.endpoint),
+    apiKeyEnv: apiKeyEnv ?? (openai ? null : DEFAULT_RUNNER_CONFIG.apiKeyEnv),
     timeoutMs: positive(c.timeoutMs, DEFAULT_RUNNER_CONFIG.timeoutMs),
     maxTokens: positive(c.maxTokens, DEFAULT_RUNNER_CONFIG.maxTokens),
     anthropicVersion: text(c.anthropicVersion) ?? DEFAULT_RUNNER_CONFIG.anthropicVersion,
-    format: text(c.format) ?? DEFAULT_RUNNER_CONFIG.format,
+    format,
   };
 }
 
 /** The runner's settings plus the key its config names, or null when it is unset. */
 export function resolveRunner(cfg = {}, env = process.env) {
   const settings = runnerConfig(cfg);
-  const key = env?.[settings.apiKeyEnv];
+  // No key name means no key: the settings carry null when the config named
+  // none, and an unset variable reads as undefined.
+  const key = settings.apiKeyEnv ? env?.[settings.apiKeyEnv] : undefined;
   return { ...settings, key: typeof key === "string" && key ? key : null };
+}
+
+/**
+ * What the config is missing for the format it picked, as a reason to discard
+ * the turn, or null when nothing is missing. Only the OpenAI-compatible format
+ * needs anything: its endpoint and key name have no default, because the
+ * defaults belong to Anthropic and would send one provider's key to the
+ * other's host.
+ */
+export function missingConfig(settings) {
+  if (settings.format !== "openai") return null;
+  const missing = [];
+  if (!settings.endpoint) missing.push("endpoint");
+  if (!settings.apiKeyEnv) missing.push("apiKeyEnv");
+  if (!missing.length) return null;
+  return `openai format needs ${missing.join(" and ")} in the local config`;
 }
 
 /** Whether the config names a wire format the runner speaks. */
@@ -328,6 +360,12 @@ export async function runTurn({ prompt, cfg, env = process.env, post = postJson 
   if (!isFormat(settings.format)) {
     return { status: "discarded", reason: `unknown format: ${String(settings.format)}` };
   }
+  // An OpenAI-compatible config that does not name its own endpoint and key
+  // variable is refused before anything is sent: falling back to the Anthropic
+  // defaults would send the Anthropic key to a third-party host, or another
+  // provider's key to Anthropic.
+  const missing = missingConfig(settings);
+  if (missing) return { status: "discarded", reason: missing };
   if (!settings.key) return { status: "discarded", reason: `no key: ${settings.apiKeyEnv} is unset` };
   const body = requestBody({
     model: settings.model,

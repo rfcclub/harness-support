@@ -588,10 +588,103 @@ test("openai run turn: the child that sends the request gets no NODE_OPTIONS and
 test("openai run turn: no key means no call, and the reason names the variable, not a value", async () => {
   let called = false;
   const post = async () => { called = true; return chat('{"title":"t"}'); };
-  const turn = await r.runTurn({ prompt: "look", cfg: { format: "openai", apiKeyEnv: "RUNNER_TEST_KEY" }, env: {}, post });
+  // The endpoint is declared, so the turn gets as far as reading the key: it
+  // is the unset variable that stops it, and the reason names the variable.
+  const cfg = { format: "openai", endpoint: "https://example.invalid/v1", apiKeyEnv: "RUNNER_TEST_KEY" };
+  const turn = await r.runTurn({ prompt: "look", cfg, env: {}, post });
   assert.equal(turn.status, "discarded");
   assert.match(turn.reason, /RUNNER_TEST_KEY/);
   assert.equal(called, false);
+});
+
+test("openai run turn: an apiKeyEnv that is not declared is discarded, not filled in with the Anthropic one", async () => {
+  // Without `apiKeyEnv` the runner used to fall back to ANTHROPIC_API_KEY and
+  // send the Anthropic key to whatever host the endpoint named. The key name
+  // has no default on this format, so the turn is discarded and nothing is
+  // sent — even though ANTHROPIC_API_KEY is set in the environment.
+  let called = false;
+  const post = async () => { called = true; return chat('{"title":"t"}'); };
+  const cfg = { format: "openai", endpoint: "https://example.invalid/v1" };
+  const env = { ANTHROPIC_API_KEY: "sk-anthropic-secret", PATH: process.env.PATH };
+  const turn = await r.runTurn({ prompt: "look", cfg, env, post });
+  assert.equal(turn.status, "discarded");
+  assert.equal(turn.proposal, undefined);
+  assert.match(turn.reason, /apiKeyEnv/);
+  assert.equal(called, false);
+  // The key is not in the reason either: the turn never got far enough to
+  // read one, and no value is quoted back.
+  assert.equal(JSON.stringify(turn).includes("sk-anthropic-secret"), false);
+});
+
+test("openai run turn: an endpoint that is not declared is discarded, not filled in with the Anthropic one", async () => {
+  // Without `endpoint` the runner used to post another provider's key to
+  // https://api.anthropic.com/v1/messages/chat/completions. The endpoint has
+  // no default on this format, so the turn is discarded and nothing is sent.
+  let called = false;
+  const post = async () => { called = true; return chat('{"title":"t"}'); };
+  const cfg = { format: "openai", apiKeyEnv: "RUNNER_TEST_KEY" };
+  const env = { RUNNER_TEST_KEY: "sk-test-secret", PATH: process.env.PATH };
+  const turn = await r.runTurn({ prompt: "look", cfg, env, post });
+  assert.equal(turn.status, "discarded");
+  assert.equal(turn.proposal, undefined);
+  assert.match(turn.reason, /endpoint/);
+  assert.equal(called, false);
+  assert.equal(JSON.stringify(turn).includes("sk-test-secret"), false);
+});
+
+test("openai run turn: both declared is the only shape that sends, and it still works as before", async () => {
+  // The endpoint and the key name are both in the config: the turn goes out
+  // with the bearer token in the header, exactly as it did before the guard.
+  const server = await endpoint(chat('{"title":"a change","text":"the branch moved"}'), "/v1/chat/completions");
+  try {
+    const cfg = { format: "openai", endpoint: `${server.base}/v1`, apiKeyEnv: "RUNNER_TEST_KEY", model: "m-1" };
+    const turn = await r.runTurn({ prompt: "look at the state", cfg, env: { RUNNER_TEST_KEY: "sk-test-secret" } });
+    assert.equal(turn.status, "ok");
+    assert.equal(turn.proposal.title, "a change");
+    const sent = server.seen[0];
+    assert.equal(sent.url, "/v1/chat/completions");
+    assert.equal(sent.headers.authorization, "Bearer sk-test-secret");
+    assert.equal(sent.headers["x-api-key"], undefined);
+    assert.equal(sent.headers["anthropic-version"], undefined);
+  } finally {
+    await server.close();
+  }
+});
+
+test("openai config: the endpoint and key name have no Anthropic default, so a bare openai config declares neither", () => {
+  // The Anthropic format keeps its defaults.
+  const anthropic = r.runnerConfig({});
+  assert.equal(anthropic.endpoint, r.DEFAULT_RUNNER_CONFIG.endpoint);
+  assert.equal(anthropic.apiKeyEnv, r.DEFAULT_RUNNER_CONFIG.apiKeyEnv);
+  // The OpenAI-compatible one does not: an unset field stays null rather than
+  // borrowing Anthropic's endpoint or key name.
+  const openai = r.runnerConfig({ format: "openai" });
+  assert.equal(openai.endpoint, null);
+  assert.equal(openai.apiKeyEnv, null);
+  assert.equal(openai.format, "openai");
+  // A field that is there is kept; only the missing one stays null.
+  const half = r.runnerConfig({ format: "openai", endpoint: "https://example.invalid/v1" });
+  assert.equal(half.endpoint, "https://example.invalid/v1");
+  assert.equal(half.apiKeyEnv, null);
+  const otherHalf = r.runnerConfig({ format: "openai", apiKeyEnv: "MY_KEY" });
+  assert.equal(otherHalf.endpoint, null);
+  assert.equal(otherHalf.apiKeyEnv, "MY_KEY");
+  // An empty or wrong-kind field is missing, not a value.
+  for (const bad of [{ endpoint: "" }, { endpoint: "  " }, { endpoint: 3 }, { endpoint: null }, { endpoint: [] }]) {
+    assert.equal(r.runnerConfig({ format: "openai", ...bad }).endpoint, null, JSON.stringify(bad));
+  }
+  // resolveRunner reads no key when the config names no variable, even with
+  // ANTHROPIC_API_KEY set.
+  const resolved = r.resolveRunner({ format: "openai", endpoint: "https://example.invalid/v1" }, { ANTHROPIC_API_KEY: "sk-anthropic" });
+  assert.equal(resolved.key, null);
+  assert.equal(resolved.apiKeyEnv, null);
+  // missingConfig names what is missing and nothing when both are there.
+  assert.match(r.missingConfig(r.runnerConfig({ format: "openai" })), /endpoint and apiKeyEnv/);
+  assert.match(r.missingConfig(r.runnerConfig({ format: "openai", endpoint: "https://x/v1" })), /apiKeyEnv/);
+  assert.match(r.missingConfig(r.runnerConfig({ format: "openai", apiKeyEnv: "MY_KEY" })), /endpoint/);
+  assert.equal(r.missingConfig(r.runnerConfig({ format: "openai", endpoint: "https://x/v1", apiKeyEnv: "MY_KEY" })), null);
+  // The Anthropic format has nothing to declare: its defaults are its own.
+  assert.equal(r.missingConfig(r.runnerConfig({})), null);
 });
 
 test("openai run turn: an unknown format is a config mistake, not a fallback", async () => {

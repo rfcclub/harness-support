@@ -103,3 +103,15 @@ test("look fingerprint: equal state means no model call", async () => {
   assert.equal(saved.fingerprint, first);
   assert.equal((await p.readLastLook(home)).fingerprint, first);
 });
+
+test("spool: an id that escapes the spool is refused and nothing is written outside HEARTBEAT_HOME", async () => {
+  const home = await tmp();
+  const escaped = join(home, "escaped.json");
+  for (const bad of ["../escaped", "../../escaped", "sub/escaped", "..", ".", ""]) {
+    await assert.rejects(() => p.spoolProposal(home, { id: bad, agent: "agent-a", title: "t" }), /invalid proposal id/);
+  }
+  await assert.rejects(() => readFile(escaped, "utf8"));
+  // The spool still works for a plain id.
+  await p.spoolProposal(home, { id: "p1", agent: "agent-a", title: "ok" });
+  assert.deepEqual((await p.listSpool(home)).map((i) => i.id), ["p1"]);
+});

@@ -97,7 +97,18 @@ export function decidePush({ ledger, proposal, agent, now, hours, timeZone, sour
 
 const spoolDir = (home) => join(home, "spool");
 const ledgerPath = (home) => join(home, "ledger.json");
-const proposalPath = (home, id) => join(spoolDir(home), `${id}.json`);
+
+// A proposal id is a single path segment inside the spool: no separators, no
+// traversal, no empty or dot-only name. Anything else is refused before it can
+// name a file, so `../escaped` cannot write outside HEARTBEAT_HOME.
+function assertProposalId(id) {
+  if (typeof id !== "string" || !id || id === "." || id === ".." || /[\\/]/.test(id) || id.includes("\0")) {
+    throw new Error(`invalid proposal id: ${JSON.stringify(id)}`);
+  }
+  return id;
+}
+
+const proposalPath = (home, id) => join(spoolDir(home), `${assertProposalId(id)}.json`);
 
 async function readJson(path, fallback) {
   try {
@@ -129,7 +140,8 @@ export async function appendLedger(home, entry) {
 
 /** Writes a proposal to the spool. A duplicate id overwrites the same file. */
 export async function spoolProposal(home, proposal) {
-  if (!proposal || typeof proposal !== "object" || !proposal.id) throw new Error("a proposal needs an id");
+  if (!proposal || typeof proposal !== "object") throw new Error("a proposal needs an id");
+  assertProposalId(proposal.id);
   const record = { ...proposal, factKey: proposal.factKey ?? factKeyOf(proposal) };
   await writeJsonAtomic(proposalPath(home, record.id), record);
   return record;

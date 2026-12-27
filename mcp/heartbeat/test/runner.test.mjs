@@ -380,6 +380,21 @@ test("proposal: the runner's JSON becomes a spool proposal, with the agent and s
   assert.equal(bare.agent, "a");
 });
 
+test("proposal: the sourceState the caller passes wins over the one the model wrote", () => {
+  // The push gate compares the spooled sourceState with what the code reads
+  // again before a push. A fingerprint the caller computed is the one that
+  // must survive; a value the model wrote would make the comparison fail and
+  // the proposal expire undelivered (issue #27).
+  const callerWins = r.proposalOf({ sourceState: "model" }, { sourceState: "code-fp" });
+  assert.equal(callerWins.sourceState, "code-fp");
+  // With no caller value the model's is the only one there is.
+  const modelOnly = r.proposalOf({ sourceState: "model" }, {});
+  assert.equal(modelOnly.sourceState, "model");
+  // An empty caller string is no caller value.
+  const empty = r.proposalOf({ sourceState: "model" }, { sourceState: "" });
+  assert.equal(empty.sourceState, "model");
+});
+
 test("proposal: a runner turn spools into the push gate, which is where sending is decided", async () => {
   const home = await tmp();
   const server = await endpoint(said('{"title":"a change","text":"the branch moved"}'));

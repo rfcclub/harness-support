@@ -84,7 +84,7 @@ export function requestHeaders({ key, anthropicVersion = DEFAULT_RUNNER_CONFIG.a
 export function childEnv(env = process.env) {
   const out = {};
   if (!env || typeof env !== "object") return out;
-  for (const name of ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "NODE_OPTIONS"]) {
+  for (const name of ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"]) {
     if (typeof env[name] === "string" && env[name]) out[name] = env[name];
   }
   return out;
@@ -102,31 +102,54 @@ function isToolItem(item) {
     || kind === "thinking" || kind === "redacted_thinking";
 }
 
+/** Whether one content item is text: the only kind of item a bare turn reads. */
+function isTextItem(item) {
+  return Boolean(item) && typeof item === "object" && item.type === "text" && typeof item.text === "string";
+}
+
 /** The text of one content item, or null for anything that is not text. */
 function textOf(item) {
   return item?.type === "text" && typeof item.text === "string" ? item.text : null;
 }
 
 /**
+ * A reason with the key taken out of it. An error message from the endpoint or
+ * from the transport can quote back the header it was sent, so a reason is
+ * never written down with the key still in it.
+ */
+export function scrubKey(reason, key) {
+  const out = String(reason ?? "");
+  if (typeof key !== "string" || !key) return out;
+  return out.split(key).join("[redacted]");
+}
+
+/**
  * The model's answer to a bare turn, read as JSON, or the reason it is not
  * one. Only text is read. A response that carries a tool call, a thinking
- * block or an unfinished stop reason is discarded whole, as is a response
- * whose text is not a JSON object: a turn that called a tool cannot be
- * trusted to have done only what its text says.
+ * block, an item that is not text or an unfinished stop reason is discarded
+ * whole, as is a response whose text is not a JSON object: a turn that called
+ * a tool cannot be trusted to have done only what its text says. The key, when
+ * one is given, is scrubbed out of the reason.
  */
-export function readTurn(response) {
-  if (!response || typeof response !== "object") return { status: "discarded", reason: "no response" };
-  if (response.error) return { status: "discarded", reason: `api error: ${response.error.message ?? "unknown"}` };
+export function readTurn(response, { key } = {}) {
+  const discarded = (reason) => ({ status: "discarded", reason: scrubKey(reason, key) });
+  if (!response || typeof response !== "object") return discarded("no response");
+  if (response.error) return discarded(`api error: ${response.error.message ?? "unknown"}`);
   // A bare turn is one message with a stop reason that says it finished.
-  if (response.stop_reason === "tool_use") return { status: "discarded", reason: "tool_use" };
+  if (response.stop_reason === "tool_use") return discarded("tool_use");
   if (response.stop_reason !== "end_turn" && response.stop_reason !== "max_tokens") {
-    return { status: "discarded", reason: `unfinished turn: ${String(response.stop_reason)}` };
+    return discarded(`unfinished turn: ${String(response.stop_reason)}`);
   }
   const content = Array.isArray(response.content) ? response.content : [];
-  if (content.some(isToolItem)) return { status: "discarded", reason: "tool call in the output" };
+  if (content.some(isToolItem)) return discarded("tool call in the output");
+  // Text is the only kind of item a bare turn may carry. Any other kind is
+  // discarded rather than skipped over: what the model said beside it cannot
+  // be trusted to be all it did.
+  if (!content.every(isTextItem)) return discarded("not a text item in the output");
   const body = content.map(textOf).filter((t) => t !== null).join("\n");
-  if (!body.trim()) return { status: "discarded", reason: "no text" };
-  return parseProposalText(body);
+  if (!body.trim()) return discarded("no text");
+  const read = parseProposalText(body);
+  return read.status === "ok" ? read : discarded(read.reason);
 }
 
 /**
@@ -150,13 +173,15 @@ export function parseProposalText(text) {
 
 // The child only sends the request and prints the response body: it is given
 // the headers (and so the key) on stdin, and nothing else of this process.
+// A redirect is an error, not a hop: following one would replay the headers,
+// key and all, to an endpoint the config never named.
 const FETCHER = `
 const chunks = [];
 process.stdin.on("data", (c) => chunks.push(c));
 process.stdin.on("end", async () => {
   const { url, headers, body } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
   try {
-    const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
+    const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), redirect: "error" });
     process.stdout.write(await res.text());
   } catch (err) {
     process.stdout.write(JSON.stringify({ error: { message: String(err && err.message || err) } }));
@@ -205,7 +230,7 @@ export async function runTurn({ prompt, cfg, env = process.env, post = postJson 
     timeoutMs: settings.timeoutMs,
     env,
   });
-  return readTurn(response);
+  return readTurn(response, { key: settings.key });
 }
 
 /** The proposal the runner's JSON names, as the spool wants it. */

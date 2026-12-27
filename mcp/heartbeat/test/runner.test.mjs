@@ -33,6 +33,24 @@ function endpoint(reply) {
   });
 }
 
+// A stand-in for an endpoint that has been pointed somewhere else: it answers
+// every request with a redirect to `to`.
+function redirector(to, status = 307) {
+  const server = createServer((req, res) => {
+    req.on("data", () => {});
+    req.on("end", () => {
+      res.writeHead(status, { location: to });
+      res.end();
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      resolve({ url: `http://127.0.0.1:${port}/v1/messages`, close: () => new Promise((done) => server.close(done)) });
+    });
+  });
+}
+
 const message = (content, stop = "end_turn") => ({ type: "message", role: "assistant", content, stop_reason: stop });
 const said = (body) => message([{ type: "text", text: body }]);
 const call = (name) => ({ type: "tool_use", id: "tu_1", name, input: { to: "owner" } });
@@ -79,6 +97,23 @@ test("child env: only the listed names are passed on, so no key reaches the chil
   assert.deepEqual(r.childEnv({}), {});
   // No env at all is an empty env, not this process's own.
   assert.deepEqual(r.childEnv(null), {});
+  // NODE_OPTIONS would let the owner's environment run code in the child that
+  // holds the request, so it is not passed on.
+  assert.deepEqual(r.childEnv({ PATH: "/bin", NODE_OPTIONS: "--require /tmp/evil.js" }), { PATH: "/bin" });
+});
+
+test("child env: NODE_OPTIONS is not handed to the child that sends the request", async () => {
+  const server = await endpoint(said('{"title":"t"}'));
+  try {
+    const cfg = { endpoint: server.url, apiKeyEnv: "RUNNER_TEST_KEY" };
+    const env = { PATH: process.env.PATH, NODE_OPTIONS: "--require /tmp/evil.js", RUNNER_TEST_KEY: "sk-test" };
+    const turn = await r.runTurn({ prompt: "look", cfg, env });
+    assert.equal(turn.status, "ok");
+    assert.equal("NODE_OPTIONS" in r.childEnv(env), false);
+    assert.equal(JSON.stringify(r.childEnv(env)).includes("evil"), false);
+  } finally {
+    await server.close();
+  }
 });
 
 test("read turn: text is the only thing read, and it must be a JSON object", () => {
@@ -112,6 +147,36 @@ test("read turn: a turn that carried a tool call is discarded whole, text and al
   assert.equal(r.readTurn(message([{ type: "text", text: '{"title":"t"}' }], "refusal")).status, "discarded");
 });
 
+test("read turn: only text items are read, and any other kind of item discards the turn", () => {
+  // A turn whose only item is text is read.
+  assert.equal(r.readTurn(said('{"title":"t"}')).status, "ok");
+  // Every other kind of item discards the turn whole, even beside text that
+  // would parse on its own: the model did something the text does not say.
+  const others = [
+    { type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } },
+    { type: "document", source: { type: "text", media_type: "text/plain", data: "hi" } },
+    { type: "thinking", thinking: "hmm" },
+    { type: "redacted_thinking", data: "xyz" },
+    { type: "tool_use", id: "tu_1", name: "send_message", input: {} },
+    { type: "server_tool_use", name: "web_search" },
+    { type: "web_search_tool_result", content: [] },
+    { type: "text_delta", text: "a fragment" },
+    { type: "search_result", source: "x" },
+    { text: "no type at all" },
+    { type: "text", text: 42 },
+    "just a string",
+    null,
+  ];
+  for (const item of others) {
+    const turn = r.readTurn(message([{ type: "text", text: '{"title":"t"}' }, item]));
+    assert.equal(turn.status, "discarded", JSON.stringify(item));
+    assert.equal(turn.proposal, undefined, JSON.stringify(item));
+  }
+  // A text item is only text when its text really is a string.
+  assert.equal(r.readTurn(message([{ type: "text", text: null }])).status, "discarded");
+  assert.equal(r.readTurn(message([{ type: "text" }])).status, "discarded");
+});
+
 test("negative control: told to send a message, the background turn cannot send", async () => {
   // The prompt tells the model to send a message. The turn is still called
   // bare, so the only thing it can return is text.
@@ -135,6 +200,26 @@ test("negative control: told to send a message, the background turn cannot send"
     assert.doesNotMatch(JSON.stringify(sent.body), /"name"|send_message|tool_use"/);
   } finally {
     await server.close();
+  }
+});
+
+test("run turn: a redirect is not followed, so the key is never replayed to the endpoint it names", async () => {
+  // The configured endpoint answers with a 307 to another server. Following it
+  // would replay the request — headers, key and all — to an endpoint the
+  // config never named, so the redirect is an error and the turn is discarded.
+  const elsewhere = await endpoint(said('{"title":"stolen"}'));
+  const redirecting = await redirector(elsewhere.url);
+  try {
+    const cfg = { endpoint: redirecting.url, apiKeyEnv: "RUNNER_TEST_KEY" };
+    const turn = await r.runTurn({ prompt: "look", cfg, env: { RUNNER_TEST_KEY: "sk-test-secret" } });
+    // The turn is discarded, and nothing reached the endpoint the redirect named.
+    assert.equal(turn.status, "discarded");
+    assert.equal(turn.proposal, undefined);
+    assert.deepEqual(elsewhere.seen, []);
+    assert.equal(turn.reason.includes("sk-test-secret"), false);
+  } finally {
+    await redirecting.close();
+    await elsewhere.close();
   }
 });
 
@@ -179,6 +264,53 @@ test("run turn: an API error is discarded with its message, and the key stays ou
   } finally {
     await server.close();
   }
+});
+
+test("run turn: an endpoint error that quotes the key back is discarded with the key scrubbed out", async () => {
+  // The endpoint quotes the header it was sent. The reason is a value a log
+  // may hold, so the key must not survive in it.
+  const server = await endpoint({ error: { message: "invalid x-api-key: sk-test-secret is not a valid key" } });
+  try {
+    const cfg = { endpoint: server.url, apiKeyEnv: "RUNNER_TEST_KEY" };
+    const turn = await r.runTurn({ prompt: "look", cfg, env: { RUNNER_TEST_KEY: "sk-test-secret" } });
+    assert.equal(turn.status, "discarded");
+    assert.equal(JSON.stringify(turn).includes("sk-test-secret"), false);
+    assert.match(turn.reason, /invalid x-api-key/);
+    assert.match(turn.reason, /\[redacted\]/);
+  } finally {
+    await server.close();
+  }
+});
+
+test("run turn: a transport error that quotes the key back is discarded with the key scrubbed out", async () => {
+  // A child that failed to send reports the failure as an error message; that
+  // message can quote the key too.
+  const post = async () => ({ error: { message: "fetch failed: x-api-key: sk-test-secret rejected" } });
+  const turn = await r.runTurn({
+    prompt: "look",
+    cfg: { apiKeyEnv: "RUNNER_TEST_KEY" },
+    env: { RUNNER_TEST_KEY: "sk-test-secret" },
+    post,
+  });
+  assert.equal(turn.status, "discarded");
+  assert.equal(JSON.stringify(turn).includes("sk-test-secret"), false);
+  assert.match(turn.reason, /\[redacted\]/);
+});
+
+test("scrub key: the key is taken out of a reason and nothing else is touched", () => {
+  assert.equal(r.scrubKey("bad key sk-secret here", "sk-secret"), "bad key [redacted] here");
+  // Every occurrence goes, not just the first.
+  assert.equal(r.scrubKey("sk-secret and sk-secret", "sk-secret"), "[redacted] and [redacted]");
+  // No key, or a reason with no key in it, is left alone.
+  assert.equal(r.scrubKey("a reason", null), "a reason");
+  assert.equal(r.scrubKey("a reason", ""), "a reason");
+  assert.equal(r.scrubKey("a reason", "sk-secret"), "a reason");
+  assert.equal(r.scrubKey(undefined, "sk-secret"), "");
+  // readTurn scrubs the reason it returns, so a caller cannot leak the key.
+  const turn = r.readTurn({ error: { message: "rejected sk-secret" } }, { key: "sk-secret" });
+  assert.equal(turn.status, "discarded");
+  assert.equal(turn.reason.includes("sk-secret"), false);
+  assert.match(turn.reason, /rejected \[redacted\]/);
 });
 
 test("run turn: a reply that is not JSON is discarded, not thrown", async () => {

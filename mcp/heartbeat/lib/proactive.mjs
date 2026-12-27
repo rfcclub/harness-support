@@ -56,10 +56,18 @@ export function gateDecision(proposal, now, context = {}) {
   if (then != null && current != null && then !== current) return "expire";
   if (context.alreadyHandled === true) return "drop";
   const hours = context.hours ?? DEFAULT_HOURS;
-  const zone = context.timeZone ?? "UTC";
+  // Allowed hours are the owner's own: with no timeZone the window is read off
+  // the local clock, the same clock minutesOfDay reads by default. A caller
+  // that means UTC has to say so.
+  const zone = context.timeZone;
   if (!inAllowedHours(now, hours, zone)) return "wait";
   return "push";
 }
+
+// The ledger decisions that claim a proposal and its fact: "pushed" took it,
+// "duplicate" refused it because someone already had. Every other decision
+// (wait, drop, expire) leaves the claim open.
+const CLAIMING = new Set(["pushed", "duplicate"]);
 
 /**
  * Whether the ledger allows this proposal to be claimed. One claim per
@@ -72,9 +80,12 @@ export function claimRefusal(ledger, proposal, agent) {
   if (typeof agent !== "string" || !agent) return "invalid";
   if (proposal.agent != null && proposal.agent !== agent) return "foreign";
   const entries = Array.isArray(ledger) ? ledger : [];
-  // A "wait" entry only records that a proposal was held outside the allowed
-  // hours; it does not claim the proposal or its fact.
-  const claims = entries.filter((e) => e && e.decision !== "wait");
+  // Only an entry that actually took the proposal claims it. A "wait" records
+  // that it was held outside the allowed hours; a "drop" or "expire" records
+  // that someone else looked and left it alone. Neither claims the proposal or
+  // its fact, so a refused check cannot burn the fact for the agent who owns
+  // it.
+  const claims = entries.filter((e) => CLAIMING.has(e?.decision));
   if (claims.some((e) => e?.id === proposal.id)) return "duplicate";
   if (proposal.factKey && claims.some((e) => e?.factKey === proposal.factKey)) return "duplicate";
   return null;
@@ -192,6 +203,13 @@ export async function checkProposal(home, id, context = {}) {
     if (!proposal) return { decision: "drop", reason: "missing" };
     const ledger = await readLedger(home);
     const agent = context.agent ?? proposal.agent;
+    // A claim refusal is not this agent's to act on: another agent's claim, or
+    // a check asked for by someone who does not own the proposal, must not
+    // remove the proposal from the spool or write its factKey to the ledger,
+    // or the owner would find its own work gone and its fact burned. Report
+    // the refusal and leave the spool and the ledger alone.
+    const refusal = claimRefusal(ledger, proposal, agent);
+    if (refusal) return { decision: "drop", reason: refusal };
     const decision = decidePush({
       ledger,
       proposal,
@@ -225,11 +243,10 @@ export async function markPushed(home, id, context = {}) {
     if (!proposal) return { decision: "drop", reason: "missing" };
     const ledger = await readLedger(home);
     const agent = context.agent ?? proposal.agent;
+    // Refused: leave the proposal where it is, for the same reason a refused
+    // check leaves it (see checkProposal).
     const refusal = claimRefusal(ledger, proposal, agent);
-    if (refusal) {
-      await removeProposal(home, id);
-      return { decision: "drop", reason: refusal };
-    }
+    if (refusal) return { decision: "drop", reason: refusal };
     await appendLedgerLocked(home, { id, factKey: proposal.factKey ?? factKeyOf(proposal), agent, decision: "pushed", at: new Date(context.now ?? Date.now()).toISOString() });
     await removeProposal(home, id);
     return { decision: "push", proposal };

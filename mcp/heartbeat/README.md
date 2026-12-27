@@ -48,19 +48,37 @@ reach the main session. The rules live in `lib/proactive.mjs`:
 The background turn itself lives in `lib/runner.mjs`: one bare model call
 that only prepares a proposal.
 
-- **No tools**: the request is sent with `tools: []` and `tool_choice:
-  { type: "none" }`, so the turn cannot send a message, write a file or reach
-  any other tool. Told to send a message, the turn still has nothing to send
-  with.
+- **Two wire formats**, chosen by the `format` field in `config.json`:
+  `"anthropic"` (the default) and `"openai"`, an OpenAI-compatible
+  `/chat/completions` endpoint. Both obey the same rules below; the format
+  only decides the request shape, the header the key travels in and the
+  shape the reply is read in.
+- **No tools**: the request is sent with `tools: []` and a tool choice that
+  refuses them — `{ type: "none" }` for the Anthropic format, the string
+  `"none"` for the OpenAI-compatible one — so the turn cannot send a message,
+  write a file or reach any other tool. Told to send a message, the turn
+  still has nothing to send with.
 - **Text only**: the reply's text is parsed as JSON. A turn that carried a
   tool call, a thinking block or an unfinished stop reason is discarded whole,
   as is text that is not a JSON object — what a turn says beside a call cannot
-  be trusted to be all it did.
+  be trusted to be all it did. On the OpenAI-compatible format that means
+  `choices[0].message.content` only: a `tool_calls` or `function_call` field,
+  a finish reason naming a call, content that is not a plain string, or any
+  other non-text shape discards the turn; the finish reason must be `stop` or
+  `length`.
 - **The key stays with the runner**: the model, the endpoint and the *name* of
   the environment variable holding the key come from `config.json`
-  (`model`, `endpoint`, `apiKeyEnv`). The key is read from that variable
-  and put in the request header; the child that sends the request gets an
-  environment built from a short list, so no key is ever handed to it.
+  (`model`, `endpoint`, `apiKeyEnv`, `format`). The key is read from that
+  variable and put in the request header — `x-api-key` for the Anthropic
+  format, `Authorization: Bearer` for the OpenAI-compatible one — and is
+  scrubbed out of any reason the runner reports. The child that sends the
+  request gets an environment built from a short list (no key, no
+  `NODE_OPTIONS`), and a redirect is an error rather than a hop, so the key is
+  never replayed to an endpoint the config never named.
+- **No cross-provider default**: the defaults for `endpoint` and `apiKeyEnv`
+  are Anthropic's. On the OpenAI-compatible format they are not filled in: a
+  config that names neither sends nothing and discards the turn, so one
+  provider's key never reaches another provider's host.
 
 ## Configuration
 
@@ -68,9 +86,15 @@ Everything lives under `HEARTBEAT_HOME` (default `~/.heartbeat`). Nothing in thi
 
 - `config.json` (all fields optional):
   ```json
-  { "enabled": true, "intervalMinutes": 60, "startDelayMinutes": 5, "promptFile": "<path>", "onlyIn": ["<project dir>"], "model": "<model>", "endpoint": "<url>", "apiKeyEnv": "<VAR NAME>" }
+  { "enabled": true, "intervalMinutes": 60, "startDelayMinutes": 5, "promptFile": "<path>", "onlyIn": ["<project dir>"], "model": "<model>", "endpoint": "<url>", "apiKeyEnv": "<VAR NAME>", "format": "anthropic" }
   ```
   `onlyIn` limits ticking to hosts started in those directories (or below them); without it every host ticks.
+  `format` is `"anthropic"` (the default) or `"openai"`; for `"openai"` the
+  `endpoint` is the base URL and `/chat/completions` is added by the runner.
+  On `"openai"` both `endpoint` and `apiKeyEnv` must be declared: they have no
+  Anthropic default there, because that default would send the Anthropic key
+  to a third-party host, or another provider's key to Anthropic. A config
+  that leaves either out discards the turn before anything is sent.
 - `prompt.md`: the tick prompt. Without it a generic English prompt is used. Keep your own prompt here, outside any repository.
 - `state.json`, `queue.json`, `logs/YYYY/MM/YYYY-MM-DD.md`: written by the server.
 

@@ -72,7 +72,7 @@ test("request body: no tools at all, and a tool choice that refuses them", () =>
 });
 
 test("child env: only the listed names are passed on, so no key reaches the child", () => {
-  const env = { PATH: "/bin", HOME: "/home/u", ANTHROPIC_API_KEY: "sk-secret", HEARTBEAT_HOME: "/h", MY_KEY: "k" };
+  const env = { PATH: "/bin", HOME: "/h", ANTHROPIC_API_KEY: "sk-secret", HEARTBEAT_HOME: "/h", MY_KEY: "k" };
   const child = r.childEnv(env);
   assert.deepEqual(Object.keys(child).sort(), ["HOME", "PATH"]);
   assert.equal(JSON.stringify(child).includes("sk-secret"), false);

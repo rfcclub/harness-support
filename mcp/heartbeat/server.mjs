@@ -6,6 +6,7 @@
 import { execFile } from "node:child_process";
 import { createInterface } from "node:readline";
 import * as core from "./lib/core.mjs";
+import * as proactive from "./lib/proactive.mjs";
 
 const VERSION = "0.3.1";
 const home = core.heartbeatHome();
@@ -127,6 +128,70 @@ const tools = {
       if (typeof query !== "string" || !query.trim()) throw new Error("query must be a non-empty string");
       return text(await runRecall(query));
     },
+  },
+  proactive_look: {
+    description: "Fingerprint the collected state for a background look; equal fingerprint means no model call",
+    inputSchema: {
+      type: "object",
+      properties: { state: { description: "The collected state object" } },
+      required: ["state"],
+    },
+    run: async ({ state }) => {
+      const fingerprint = proactive.stateFingerprint(state);
+      const last = await proactive.readLastLook(home);
+      const unchanged = last?.fingerprint === fingerprint;
+      if (!unchanged) await proactive.recordLook(home, fingerprint);
+      return text({ fingerprint, unchanged });
+    },
+  },
+  proactive_spool: {
+    description: "Spool a prepared proposal (id, agent, title, sourceState, expiresAt) for the push gate",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", minLength: 1 },
+        agent: { type: "string" },
+        kind: { type: "string" },
+        title: { type: "string" },
+        text: { type: "string" },
+        sourceState: { type: "string" },
+        expiresAt: { type: "string" },
+      },
+      required: ["id"],
+    },
+    run: async (args) => {
+      const record = await proactive.spoolProposal(home, args);
+      return text({ spooled: record.id, factKey: record.factKey });
+    },
+  },
+  proactive_check: {
+    description: "Apply the push gate to a spooled proposal: push, wait, expire or drop",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", minLength: 1 },
+        agent: { type: "string" },
+        sourceState: { type: "string" },
+        alreadyHandled: { type: "boolean" },
+        now: { type: "number" },
+      },
+      required: ["id"],
+    },
+    run: async ({ id, ...rest }) => text(await proactive.checkProposal(home, id, rest)),
+  },
+  proactive_mark_pushed: {
+    description: "Record that a spooled proposal was pushed and remove it from the spool",
+    inputSchema: {
+      type: "object",
+      properties: { id: { type: "string", minLength: 1 }, agent: { type: "string" } },
+      required: ["id"],
+    },
+    run: async ({ id, ...rest }) => text(await proactive.markPushed(home, id, rest)),
+  },
+  proactive_spool_list: {
+    description: "List the proposals waiting in the spool",
+    inputSchema: { type: "object", properties: {} },
+    run: async () => text(await proactive.listSpool(home)),
   },
 };
 

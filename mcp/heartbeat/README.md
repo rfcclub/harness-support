@@ -17,6 +17,26 @@ No dependencies; Node 20 or newer.
 | `heartbeat_clear_queue` | Empty the queue |
 | `heartbeat_log` / `heartbeat_read_log` | Append to and read today's log |
 | `heartbeat_recall` | Run the configured recall command with a query |
+| `proactive_look` | Fingerprint the collected state; an equal fingerprint means no model call |
+| `proactive_spool` | Spool a prepared proposal for the push gate |
+| `proactive_check` | Apply the push gate to a spooled proposal: `push`, `wait`, `expire` or `drop` |
+| `proactive_mark_pushed` | Record a push and remove the proposal from the spool |
+| `proactive_spool_list` | List the proposals waiting in the spool |
+
+## Proactive runs
+
+A background look prepares a proposal; the push gate decides whether it may
+reach the main session. The rules live in `lib/proactive.mjs`:
+
+- **Allowed hours** (default 09:00–21:30 local). Outside them a proposal
+  `wait`s; a window whose end is before its start wraps midnight.
+- **Gate**: an expired proposal or one whose source state changed since it was
+  prepared `expire`s; an already-handled one is `drop`ped.
+- **Claim**: one claim per proposal id, the same fact pushed once, and an
+  agent only handles its own work. The ledger is `ledger.json` under
+  `HEARTBEAT_HOME`; proposals wait in `spool/`.
+- **Look fingerprint**: the collected state is hashed (`look.json`); equal
+  fingerprints mean no model call.
 
 ## Configuration
 

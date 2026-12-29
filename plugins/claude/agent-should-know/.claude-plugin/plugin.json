@@ -1,0 +1,5 @@
+{
+  "name": "agent-should-know",
+  "version": "0.1.0",
+  "description": "Remind the agent of what its memory already knows: queued notes in context and a pre-send gate"
+}

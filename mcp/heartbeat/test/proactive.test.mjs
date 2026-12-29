@@ -209,3 +209,15 @@ test("lock: parallel ledger appends all land and no temp file is left behind", a
   const leftovers = (await readdir(home)).filter((n) => n.endsWith(".tmp"));
   assert.deepEqual(leftovers, []);
 });
+
+test("stateFingerprint tells two Dates apart and reads toJSON like JSON.stringify", () => {
+  assert.notEqual(p.stateFingerprint({ at: new Date(1) }), p.stateFingerprint({ at: new Date(2) }));
+  assert.equal(
+    p.stateFingerprint({ at: new Date(1) }),
+    p.stateFingerprint({ at: new Date(1).toISOString() }),
+  );
+  assert.equal(
+    p.stateFingerprint({ v: { toJSON: () => 7 } }),
+    p.stateFingerprint({ v: 7 }),
+  );
+});

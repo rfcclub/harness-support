@@ -220,3 +220,27 @@ test('no tick while the shared state says to sleep', async ($, on) => {
   await clock.advance(1 * MIN)
   expect(submitted).toEqual(['tick text'])
 })
+
+test('two sessions in different folders loaded into one module each get their own tick', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  mock.store(on)
+  mock.env(on, { HOME })
+  let sessionId = 'session-a'
+  on('session.id', () => ({ value: sessionId }))
+  const submitted: string[] = []
+  on('fs.read', (_, e) => {
+    if (e.path.endsWith('config.json')) return { value: JSON.stringify({ startDelayMinutes: 0 }) }
+    throw new Error('ENOENT')
+  })
+  on('prompt.submit', (_, e) => {
+    submitted.push(e.text)
+    return { text: e.text }
+  })
+  on('ui.status', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/work/one', surface: 'terminal', isInteractive: true })
+  sessionId = 'session-b'
+  await $.session.start({ cwd: '/work/two', surface: 'terminal', isInteractive: true })
+  await clock.advance(1 * MIN)
+  expect(submitted).toHaveLength(2)
+})

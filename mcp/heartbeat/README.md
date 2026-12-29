@@ -15,7 +15,7 @@ No dependencies; Node 20 or newer.
 | `heartbeat_remove` | Remove one task by id |
 | `heartbeat_sleep` | Send no tick for a number of minutes; 0 wakes |
 | `heartbeat_clear_queue` | Empty the queue |
-| `heartbeat_log` / `heartbeat_read_log` | Append to and read today's log |
+| `heartbeat_log` / `heartbeat_read_log` | Append to and read today's log (files and entries both use UTC dates) |
 | `heartbeat_recall` | Run the configured recall command with a query |
 | `proactive_look` | Fingerprint the collected state; an equal fingerprint means no model call |
 | `proactive_spool` | Spool a prepared proposal for the push gate |

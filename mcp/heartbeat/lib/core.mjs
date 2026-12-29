@@ -284,10 +284,11 @@ export function clearQueue(home) {
 }
 
 // ---- daily log ----
+// Files are named by UTC date, the same clock as the entry timestamps.
 export function logPath(home, date = new Date()) {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, "0");
-  const d = String(date.getDate()).padStart(2, "0");
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(date.getUTCDate()).padStart(2, "0");
   return join(home, "logs", String(y), m, `${y}-${m}-${d}.md`);
 }
 

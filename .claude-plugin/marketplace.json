@@ -8,6 +8,11 @@
       "name": "heartbeat",
       "source": "./plugins/claude/heartbeat",
       "description": "Wake an idle Claude Code session on a schedule with the shared heartbeat tick prompt"
+    },
+    {
+      "name": "agent-should-know",
+      "source": "./plugins/claude/agent-should-know",
+      "description": "Remind the agent of what its memory already knows: queued notes in context and a pre-send gate"
     }
   ]
 }

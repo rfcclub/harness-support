@@ -27,3 +27,13 @@ A marketplace added from a folder is read in place, so `/reload-plugins` picks u
 claude plugin validate plugins/claude/heartbeat
 claude plugin test plugins/claude/heartbeat
 ```
+
+## agent-should-know
+
+A Claude Code plugin that wires the shared [agent-should-know core](../agent-should-know) to hooks. `UserPromptSubmit` and `PostToolUse` add queued memory notes to the context. `PreToolUse` on tools whose name matches `send|reply|post|message` runs the pre-send gate and denies a message that asks a question memory answers.
+
+```sh
+claude plugin install agent-should-know@harness-support
+```
+
+Set `AGENT_SHOULD_KNOW_HOME` (see the core's README); the hooks point at `../../agent-should-know/cli.mjs` inside the clone.

@@ -258,6 +258,10 @@ export async function markPushed(home, id, context = {}) {
 // states that hold the same values in another order read alike. Arrays keep
 // their order: a list's order is part of the state it describes.
 function sortedJson(value) {
+  // A value with toJSON (a Date, for one) is hashed as JSON.stringify writes it.
+  if (value !== null && typeof value === "object" && typeof value.toJSON === "function") {
+    return sortedJson(value.toJSON());
+  }
   if (value === null || typeof value !== "object") return JSON.stringify(value ?? null);
   if (Array.isArray(value)) return `[${value.map(sortedJson).join(",")}]`;
   const keys = Object.keys(value).sort();

@@ -282,3 +282,21 @@ test("sleep: sets and clears sleep_until", async () => {
   await core.sleepFor(home, 0, 0);
   assert.equal((await core.readState(home)).sleep_until, null);
 });
+
+test("a holder whose lock was taken over while it was blocked cannot write", async () => {
+  const home = await tmp();
+  const lock = join(home, ".lock");
+  await assert.doesNotReject(core.assertHeld());
+  await withTimings({ staleMs: 200, waitMs: 3000 }, async () => {
+    await core.withLock(home, async () => {
+      await assert.doesNotReject(core.assertHeld());
+      const [file] = await readdir(lock);
+      // Stale and not yet broken: what a blocked holder finds on waking.
+      await age(join(lock, file));
+      await assert.rejects(core.assertHeld(), /lock was lost/);
+      // Broken and taken: its file is gone.
+      await rm(lock, { recursive: true, force: true });
+      await assert.rejects(core.assertHeld(), /lock was lost/);
+    });
+  });
+});

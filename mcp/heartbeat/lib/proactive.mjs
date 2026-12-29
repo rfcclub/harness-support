@@ -7,7 +7,7 @@
 import { readFile, writeFile, mkdir, readdir, unlink, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { withLock } from "./core.mjs";
+import { withLock, assertHeld } from "./core.mjs";
 
 // ---- pure rules ----
 
@@ -131,6 +131,7 @@ async function readJson(path, fallback) {
 }
 
 async function writeJsonAtomic(path, value) {
+  await assertHeld();
   await mkdir(dirname(path), { recursive: true });
   // A unique temp name: two writers in the same process must not share it.
   const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;

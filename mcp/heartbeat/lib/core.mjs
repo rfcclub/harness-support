@@ -5,6 +5,7 @@ import { readFile, writeFile, appendFile, mkdir, rename, rmdir, rm, readdir, lst
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 export const DEFAULT_PROMPT = [
   "[heartbeat] Scheduled tick.",
@@ -36,6 +37,7 @@ async function readJson(path, fallback) {
 }
 
 async function writeJsonAtomic(path, value) {
+  await assertHeld();
   await mkdir(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
   await writeFile(tmp, JSON.stringify(value, null, 2));
@@ -132,6 +134,22 @@ async function breakStaleLock(lock) {
   await rmdir(lock).catch(() => {});
 }
 
+// The refresh timer cannot fire while the holder's event loop is blocked, so a
+// holder blocked for longer than staleMs can lose its lock and still be inside.
+// Every write made under the lock first checks that the holder's file is still
+// there and fresh, and throws if not. The check narrows the window, it does not
+// close it: a block that starts after the check can still overlap a new holder.
+const held = new AsyncLocalStorage();
+
+/** Throws when the lock this code runs under was taken over; a no-op outside a lock. */
+export async function assertHeld() {
+  const ctx = held.getStore();
+  if (!ctx) return;
+  if (!(await lstat(ctx.file).then((s) => Date.now() - s.mtimeMs <= lockTimings.staleMs, () => false))) {
+    throw new Error("the heartbeat lock was lost while held; the write was not made");
+  }
+}
+
 /**
  * Removes the `.lock.<uuid>` directories that waiters killed before they could
  * clean up. A live waiter refreshes its file on every pass, so a directory is
@@ -195,7 +213,7 @@ export async function withLock(home, fn) {
   }
   const refresh = setInterval(() => touch(lock).catch(() => {}), lockTimings.staleMs / 4);
   try {
-    return await fn();
+    return await held.run({ file: join(lock, owner) }, fn);
   } finally {
     clearInterval(refresh);
     // Fails for a lock that is no longer ours, which then stays.

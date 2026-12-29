@@ -111,6 +111,9 @@ const LOCK_HELD = new Set(["EEXIST", "ENOTEMPTY", "ENOTDIR", "EPERM", "EACCES"])
 const isStale = (path) =>
   lstat(path).then((s) => Date.now() - s.mtimeMs > lockTimings.staleMs, () => false);
 
+const isEmptyDir = (path) =>
+  readdir(path).then((names) => names.length === 0, () => false);
+
 /**
  * Removes a dead holder's lock. Only that holder's own files are unlinked, and
  * rmdir refuses a directory with anything in it, so a lock taken meanwhile by
@@ -150,6 +153,9 @@ export async function withLock(home, fn) {
       // Fresh at the moment it becomes the lock, however long the wait was.
       await touch(mine);
       try {
+        // rename(2) on POSIX replaces an empty target directory, so an empty
+        // lock (a holder on the previous code) is checked for before renaming.
+        if (await isEmptyDir(lock)) throw Object.assign(new Error("held"), { code: "ENOTEMPTY" });
         await rename(mine, lock);
         break;
       } catch (err) {

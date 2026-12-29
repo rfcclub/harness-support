@@ -56,7 +56,7 @@ test("initialize and tools/list name every heartbeat tool", async () => {
   assert.deepEqual(list.result.tools.map((t) => t.name).sort(), [
     "heartbeat_clear_queue", "heartbeat_enqueue", "heartbeat_log", "heartbeat_prompt",
     "heartbeat_read_log", "heartbeat_recall", "heartbeat_remove", "heartbeat_sleep", "heartbeat_status",
-    "heartbeat_tick", "proactive_check", "proactive_look", "proactive_mark_pushed", "proactive_spool",
+    "heartbeat_tick", "proactive_check", "proactive_look", "proactive_mark_pushed", "proactive_quiet", "proactive_spool",
     "proactive_spool_list",
   ]);
   assert.equal((await s.call("nope", {})).error.code, -32601);

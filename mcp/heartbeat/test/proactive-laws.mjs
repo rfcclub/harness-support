@@ -226,3 +226,23 @@ test("once law: two looks at the same state in parallel report one change, not t
   const saved = await p.readLastLook(home);
   assert.equal(saved.fingerprint, results[0].fingerprint);
 });
+
+// ---- quiet law ------------------------------------------------------------
+
+test("quiet law: one look per quiet period, counted from the user's last message", async () => {
+  const home = await tmp();
+  const q = 60 * 60000;
+  const t0 = utc(10);
+  // Not quiet long enough: no look. Unknown last message: never.
+  assert.equal(p.quietLookDue({ lastUserAt: t0, now: t0 + q - 1, quietMs: q }), false);
+  assert.equal(p.quietLookDue({ lastUserAt: undefined, now: t0, quietMs: q }), false);
+  // Parallel checks in one period: exactly one look.
+  const now = t0 + q;
+  const runs = await Promise.all(Array.from({ length: 8 }, () => p.quietLookOnce(home, t0, now, q)));
+  assert.equal(runs.filter((r) => r.due).length, 1);
+  // Later in the same period: still none.
+  assert.equal((await p.quietLookOnce(home, t0, now + 5 * q, q)).due, false);
+  // A new user message starts a new period with its own look.
+  const t1 = now + 6 * q;
+  assert.equal((await p.quietLookOnce(home, t1, t1 + q, q)).due, true);
+});

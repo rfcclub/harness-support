@@ -23,6 +23,8 @@ import {
   listSpool,
   readLedger,
   appendLedger,
+  quietLookDue,
+  quietLookOnce,
 } from "./proactive.mjs";
 
 export const rules = {
@@ -43,4 +45,6 @@ export const rules = {
   listSpool,
   readLedger,
   appendLedger,
+  quietLookDue,
+  quietLookOnce,
 };

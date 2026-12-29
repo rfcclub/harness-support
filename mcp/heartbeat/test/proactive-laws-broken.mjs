@@ -125,3 +125,13 @@ test("BROKEN once law: two parallel looks with the old read-then-record both rep
   // reports eight, so this assertion fails.
   assert.equal(results.filter((r) => r.unchanged === false).length, 1);
 });
+
+// Wrong quiet rule: due whenever enough time has passed, so every wake in the
+// same quiet period looks again.
+const quietEveryWake = ({ lastUserAt, now, quietMs }) => now - lastUserAt >= quietMs;
+
+test("BROKEN quiet law: a rule with no per-period memory looks again in the same period", () => {
+  const q = 3600000;
+  const args = { lastUserAt: 1000, lastLookFor: 1000, now: 1000 + 2 * q, quietMs: q };
+  assert.equal(p.quietLookDue(args), quietEveryWake(args));
+});

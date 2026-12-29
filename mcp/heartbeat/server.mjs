@@ -143,6 +143,15 @@ const tools = {
       return text(await proactive.lookOnce(home, state));
     },
   },
+  proactive_quiet: {
+    description: "Decide whether one look is due after the user has been quiet; one per quiet period, measured from the user's last message time (ms since epoch)",
+    inputSchema: {
+      type: "object",
+      properties: { last_user_at: { type: "number" }, quiet_minutes: { type: "number", minimum: 1 }, now: { type: "number" } },
+      required: ["last_user_at"],
+    },
+    run: async ({ last_user_at, quiet_minutes, now }) => text(await proactive.quietLookOnce(home, last_user_at, now, quiet_minutes ? quiet_minutes * 60000 : undefined)),
+  },
   proactive_spool: {
     description: "Spool a prepared proposal (id, agent, title, sourceState, expiresAt) for the push gate",
     inputSchema: {

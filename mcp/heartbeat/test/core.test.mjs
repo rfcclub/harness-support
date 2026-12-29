@@ -297,3 +297,11 @@ test("sleep: sets and clears sleep_until", async () => {
   await core.sleepFor(home, 0, 0);
   assert.equal((await core.readState(home)).sleep_until, null);
 });
+
+test("log file name uses the same UTC date as the entry stamp", async () => {
+  const home = await tmp();
+  const at = new Date("2026-01-02T02:00:00Z");
+  await core.appendLog(home, "x", at);
+  assert.ok(core.logPath(home, at).endsWith("2026-01-02.md"));
+  assert.match(await core.readLog(home, at), /^- \[2026-01-02T02:00:00\.000Z\] x/);
+});

@@ -135,10 +135,39 @@ async function breakStaleLock(lock) {
   await rmdir(lock).catch(() => {});
 }
 
+/**
+ * Removes the `.lock.<uuid>` directories that waiters killed before they could
+ * clean up. A live waiter refreshes its file on every pass, so a directory is
+ * only removed once everything in it is stale (an empty one by its own age).
+ */
+async function sweepStaleAside(home) {
+  let entries;
+  try {
+    entries = await readdir(home);
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    if (!name.startsWith(".lock.")) continue;
+    const dir = join(home, name);
+    let inside;
+    try {
+      inside = await readdir(dir);
+    } catch {
+      continue;
+    }
+    if (!inside.length && !(await isStale(dir))) continue;
+    let live = false;
+    for (const f of inside) if (!(await isStale(join(dir, f)))) live = true;
+    if (!live) await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 export async function withLock(home, fn) {
   await mkdir(home, { recursive: true });
   const lock = join(home, ".lock");
   const owner = randomUUID();
+  await sweepStaleAside(home);
   // Built aside and renamed into place, so a held lock is never empty.
   const mine = join(home, `.lock.${owner}`);
   const touch = (dir) => {
@@ -290,10 +319,11 @@ export function clearQueue(home) {
 }
 
 // ---- daily log ----
+// Files are named by UTC date, the same clock as the entry timestamps.
 export function logPath(home, date = new Date()) {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, "0");
-  const d = String(date.getDate()).padStart(2, "0");
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(date.getUTCDate()).padStart(2, "0");
   return join(home, "logs", String(y), m, `${y}-${m}-${d}.md`);
 }
 

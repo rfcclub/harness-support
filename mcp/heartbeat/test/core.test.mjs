@@ -91,6 +91,21 @@ test("a fresh empty lock (a holder on the previous code) is waited for, not take
   assert.deepEqual(await core.listQueue(home), ["a"]);
 });
 
+test("a later lock user removes the aside directory of a killed waiter, not a live one's", async () => {
+  const home = await tmp();
+  const dead = join(home, ".lock.dead");
+  const live = join(home, ".lock.live");
+  await mkdir(dead);
+  await writeFile(join(dead, "dead"), "");
+  await age(join(dead, "dead"));
+  await mkdir(live);
+  await writeFile(join(live, "live"), "");
+  await core.enqueue(home, "a");
+  const names = await readdir(home);
+  assert.ok(!names.includes(".lock.dead"));
+  assert.ok(names.includes(".lock.live"));
+});
+
 test("a holder that runs past the stale age keeps its lock", async () => {
   const home = await tmp();
   await withTimings({ staleMs: 200, waitMs: 3000 }, async () => {
@@ -293,4 +308,12 @@ test("sleep: sets and clears sleep_until", async () => {
   assert.equal(core.isAsleep(state, 30 * 60_000), false);
   await core.sleepFor(home, 0, 0);
   assert.equal((await core.readState(home)).sleep_until, null);
+});
+
+test("log file name uses the same UTC date as the entry stamp", async () => {
+  const home = await tmp();
+  const at = new Date("2026-01-02T02:00:00Z");
+  await core.appendLog(home, "x", at);
+  assert.ok(core.logPath(home, at).endsWith("2026-01-02.md"));
+  assert.match(await core.readLog(home, at), /^- \[2026-01-02T02:00:00\.000Z\] x/);
 });

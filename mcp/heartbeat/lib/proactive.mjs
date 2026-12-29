@@ -258,6 +258,10 @@ export async function markPushed(home, id, context = {}) {
 // states that hold the same values in another order read alike. Arrays keep
 // their order: a list's order is part of the state it describes.
 function sortedJson(value) {
+  // A value with toJSON (a Date, for one) is hashed as JSON.stringify writes it.
+  if (value !== null && typeof value === "object" && typeof value.toJSON === "function") {
+    return sortedJson(value.toJSON());
+  }
   if (value === null || typeof value !== "object") return JSON.stringify(value ?? null);
   if (Array.isArray(value)) return `[${value.map(sortedJson).join(",")}]`;
   const keys = Object.keys(value).sort();
@@ -302,5 +306,31 @@ export async function lookOnce(home, state, now = Date.now()) {
     const unchanged = last?.fingerprint === fingerprint;
     if (!unchanged) await recordLookLocked(home, fingerprint, now);
     return { fingerprint, unchanged };
+  });
+}
+
+// ---- quiet-period trigger ----
+
+export const DEFAULT_QUIET_MINUTES = 90;
+
+/**
+ * Whether a quiet look is due. A quiet period starts at the user's last
+ * message (as the harness reports it, not a session file time) and holds one
+ * look: the period is named by that message time, so a look already made for
+ * it is not made again, and a newer message starts a new period.
+ */
+export function quietLookDue({ lastUserAt, lastLookFor, now, quietMs = DEFAULT_QUIET_MINUTES * 60000 }) {
+  if (!Number.isFinite(lastUserAt) || !Number.isFinite(now)) return false;
+  if (lastLookFor === lastUserAt) return false;
+  return now - lastUserAt >= quietMs;
+}
+
+/** Decide and record a quiet look in one locked step. Returns { due, period }. */
+export async function quietLookOnce(home, lastUserAt, now = Date.now(), quietMs) {
+  return withLock(home, async () => {
+    const saved = await readJson(join(home, "quiet.json"), null);
+    const due = quietLookDue({ lastUserAt, lastLookFor: saved?.lastLookFor, now, quietMs });
+    if (due) await writeJsonAtomic(join(home, "quiet.json"), { lastLookFor: lastUserAt, at: new Date(now).toISOString() });
+    return { due, period: lastUserAt };
   });
 }

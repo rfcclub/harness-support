@@ -15,9 +15,10 @@ No dependencies; Node 20 or newer.
 | `heartbeat_remove` | Remove one task by id |
 | `heartbeat_sleep` | Send no tick for a number of minutes; 0 wakes |
 | `heartbeat_clear_queue` | Empty the queue |
-| `heartbeat_log` / `heartbeat_read_log` | Append to and read today's log |
+| `heartbeat_log` / `heartbeat_read_log` | Append to and read today's log (files and entries both use UTC dates) |
 | `heartbeat_recall` | Run the configured recall command with a query |
 | `proactive_look` | Fingerprint the collected state; an equal fingerprint means no model call |
+| `proactive_quiet` | Is a look due after the user was quiet: once per quiet period, counted from the user's last message |
 | `proactive_spool` | Spool a prepared proposal for the push gate |
 | `proactive_check` | Apply the push gate to a spooled proposal: `push`, `wait`, `expire` or `drop` |
 | `proactive_mark_pushed` | Record a push and remove the proposal from the spool |
@@ -48,6 +49,10 @@ reach the main session. The rules live in `lib/proactive.mjs`:
   fingerprint; equal fingerprints mean no model call. The read, the compare and
   the record are one step under the shared lock (`lookOnce`), so two looks that
   run at the same time cannot both report a change for the same state.
+- **Quiet look**: one look per quiet period. The period is named by the
+  user's last message time (reported by the harness, not a session file
+  time), so later wakes in it do nothing and a newer message starts a new
+  period. The check and the record are one locked step (`quietLookOnce`).
 
 ## Background runner
 

@@ -79,6 +79,18 @@ test("a stale lock left by a killed holder is taken over, whatever it contains",
   }
 });
 
+test("a fresh empty lock (a holder on the previous code) is waited for, not taken", async () => {
+  const home = await tmp();
+  const lock = join(home, ".lock");
+  await mkdir(lock);
+  await withTimings({ staleMs: 400, waitMs: 3000 }, async () => {
+    const started = Date.now();
+    await within(5000, core.enqueue(home, "a"));
+    assert.ok(Date.now() - started >= 300, "took the lock at once");
+  });
+  assert.deepEqual(await core.listQueue(home), ["a"]);
+});
+
 test("a later lock user removes the aside directory of a killed waiter, not a live one's", async () => {
   const home = await tmp();
   const dead = join(home, ".lock.dead");

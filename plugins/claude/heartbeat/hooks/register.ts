@@ -18,8 +18,9 @@ const CHECK_MS = 60_000
  * the shared schedule rule in `isDue` is unchanged.
  */
 // Module state starts over on every reload, so the timer is armed again.
-let armed = false
-let armedCwd: string | undefined
+// A host that runs several sessions in one process may load this module once and
+// share it, so the state is kept per session id: each session arms its own timer.
+const armedCwds = new Map<string, string>()
 
 // The store is shared by every session, so the record is keyed by session too:
 // work in another session in the same folder is not this one's activity.
@@ -27,16 +28,17 @@ const activityKey = async ($: EngineInterface, cwd: string) => `activity:${cwd}:
 
 /** Records that the main conversation was just active, once the timer is armed. */
 async function markActivity($: EngineInterface): Promise<void> {
-  if (armedCwd === undefined) return
   try {
+    const armedCwd = armedCwds.get(await $.session.id())
+    if (armedCwd === undefined) return
     await $.store.set(await activityKey($, armedCwd), await $.clock.now())
   } catch {}
 }
 
 async function arm($: EngineInterface, cwd: string): Promise<void> {
-  if (armed) return
-  armed = true
-  armedCwd = cwd
+  const sessionId = await $.session.id()
+  if (armedCwds.has(sessionId)) return
+  armedCwds.set(sessionId, cwd)
 
   const startedAt = await $.clock.now()
   const home = (await $.env.get('HEARTBEAT_HOME')) || `${(await $.env.get('HOME')) ?? ''}/.heartbeat`
@@ -105,7 +107,7 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
     if (e.agentId) return result
-    if (!armed && (await $.session.surfaces()).length > 0) await arm($, await $.session.cwd())
+    if (!armedCwds.has(await $.session.id()) && (await $.session.surfaces()).length > 0) await arm($, await $.session.cwd())
     await markActivity($)
     return result
   })

@@ -13,6 +13,9 @@ Every cell is one of:
 - **local**: seen in this survey from the installed command line (`--help`
   output of the version in the table). Help text shows a flag exists. It does
   not show how the feature behaves.
+- **local (tested)**: an Antigravity cell backed by a run inside a live session
+  and the tool schemas seen there, not by help text. Its timings and limits
+  come from that run.
 - **unchecked**: not verified. Needs a documentation read or a run.
 
 ## Versions checked

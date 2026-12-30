@@ -44,8 +44,10 @@ Every cell is one of:
   cells above). Every other unchecked cell needs that read, plus one local test per harness: start a slow command next to a fast
   one in one reply, and note when and how each result returns.
 - Antigravity: the slow MCP call test is still unchecked. No Antigravity documentation was read; its `local` cells come from one run and the tool schemas seen in that session.
-- Claude Code's own settings and docs folders were not read: the work machine
-  protects them.
+- Claude Code's own settings folders and installed docs were not read: the work
+  machine protects them. The docs cells come from the public documentation
+  pages only, and no background command was run locally, so the limits there
+  may differ for the installed version.
 
 ## Next step
 

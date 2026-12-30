@@ -22,24 +22,24 @@ Every cell is one of:
 | Claude Code | 2.1.354 | local `--version` |
 | Codex | codex-cli 0.179.0 | local `--version` |
 | Reasonix | dev build | local `--version` |
-| Antigravity | not installed | command not found on the survey machine |
+| Antigravity | agy 1.6.5 | local `--version`, tested inside an active Antigravity session |
 
 ## Findings
 
 | Question | Claude Code | Codex | Reasonix | Antigravity |
 |---|---|---|---|---|
-| Parallel tool calls in one reply | unchecked | unchecked | unchecked | unchecked |
-| Background commands | **local**: `--bg` / `--background` starts a whole session in the background. A background shell command inside a session is unchecked. | **local**: `codex queue` queues a message for an existing session. A background command inside a session is unchecked. | **local**: `reasonix task list/show/status/events/stop/cancel/monitor` exists, so tasks can be listed and cancelled. What starts a task is unchecked. | unchecked |
-| How a finished result reaches the model | unchecked | unchecked | **local**: `task events` and `task monitor` exist. Whether results are pushed to the model is unchecked. | unchecked |
-| Can an MCP tool do the same | **local**: `--mcp-config` loads MCP servers. Whether a long MCP call can return early and report later is unchecked. | **local**: `codex mcp add/list/get/remove` manages MCP servers. Long-call behavior unchecked. | **local**: `reasonix mcp add/remove/list/import` manages MCP servers. Long-call behavior unchecked. | unchecked |
-| Native support, so documentation only | unchecked | unchecked | unchecked | unchecked |
+| Parallel tool calls in one reply | unchecked | unchecked | unchecked | **local** (agy 1.6.5): yes. Three `run_command` calls in one reply (3 s, instant, 1 s) all started in the same second. The instant one returned at t+0, the 1 s one at t+1, and the 3 s one went to the background and finished at t+3. Several `read_file` and `call_mcp_tool` calls also run in one reply. |
+| Background commands | **local**: `--bg` / `--background` starts a whole session in the background. A background shell command inside a session is unchecked. | **local**: `codex queue` queues a message for an existing session. A background command inside a session is unchecked. | **local**: `reasonix task list/show/status/events/stop/cancel/monitor` exists, so tasks can be listed and cancelled. What starts a task is unchecked. | **local**: yes. `run_command` takes `WaitMsBeforeAsync` (500-10000 ms), `IsDaemon` and `NotificationTimeoutSeconds`. A command running past the wait moves to the background and returns a task ID and log reference. `manage_task` supports `list`, `status`, `send_input`, `kill`. The `schedule` tool gives one-shot timers and recurring prompts. |
+| How a finished result reaches the model | unchecked | unchecked | **local**: `task events` and `task monitor` exist. Whether results are pushed to the model is unchecked. | **local**: the runtime injects a system message with task ID, duration, exit code and stdout (or a truncated preview with a log reference) and wakes the model. No polling. `NotificationTimeoutSeconds` sends a still-running notice. |
+| Can an MCP tool do the same | **local**: `--mcp-config` loads MCP servers. Whether a long MCP call can return early and report later is unchecked. | **local**: `codex mcp add/list/get/remove` manages MCP servers. Long-call behavior unchecked. | **local**: `reasonix mcp add/remove/list/import` manages MCP servers. Long-call behavior unchecked. | **unchecked**: `call_mcp_tool` exposes no background or timeout parameters. Whether the host backgrounds a slow MCP call was not tested. |
+| Native support, so documentation only | unchecked | unchecked | unchecked | **partial (local)**: yes for shell commands (`run_command` + `manage_task`) and timers (`schedule`). Unchecked for arbitrary MCP tools. |
 
 ## Not done
 
 - No documentation was read for any harness. Every unchecked cell needs that
   read, plus one local test per harness: start a slow command next to a fast
   one in one reply, and note when and how each result returns.
-- Antigravity needs an install before any local test.
+- Antigravity: the slow MCP call test is still unchecked. No Antigravity documentation was read; its `local` cells come from one run and the tool schemas seen in that session.
 - Claude Code's own settings and docs folders were not read: the work machine
   protects them.
 

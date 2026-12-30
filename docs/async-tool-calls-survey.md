@@ -13,6 +13,7 @@ Every cell is one of:
 - **local**: seen in this survey from the installed command line (`--help`
   output of the version in the table). Help text shows a flag exists. It does
   not show how the feature behaves.
+- **docs**: stated in the linked current documentation. Not run locally.
 - **local (tested)**: an Antigravity cell backed by a run inside a live session
   and the tool schemas seen there, not by help text. Its timings and limits
   come from that run.
@@ -32,15 +33,15 @@ Every cell is one of:
 | Question | Claude Code | Codex | Reasonix | Antigravity |
 |---|---|---|---|---|
 | Parallel tool calls in one reply | unchecked | unchecked | unchecked | **local (tested)** (agy 1.6.5): yes. Three `run_command` calls in one reply (3 s, instant, 1 s) all started in the same second. The instant one returned at t+0, the 1 s one at t+1, and the 3 s one went to the background and finished at t+3. Several `read_file` and `call_mcp_tool` calls also run in one reply. |
-| Background commands | **local**: `--bg` / `--background` starts a whole session in the background. A background shell command inside a session is unchecked. | **local**: `codex queue` queues a message for an existing session. A background command inside a session is unchecked. | **local**: `reasonix task list/show/status/events/stop/cancel/monitor` exists, so tasks can be listed and cancelled. What starts a task is unchecked. | **local (tested)**: yes. `run_command` takes `WaitMsBeforeAsync` (500-10000 ms), `IsDaemon` and `NotificationTimeoutSeconds`. A command running past the wait moves to the background and returns a task ID and log reference. `manage_task` supports `list`, `status`, `send_input`, `kill`. The `schedule` tool gives one-shot timers and recurring prompts. |
+| Background commands | **docs** ([tools reference](https://code.claude.com/docs/en/tools-reference.md#background-commands), [interactive mode](https://code.claude.com/docs/en/interactive-mode)): the Bash tool takes `run_in_background: true` and returns a task ID at once. Output goes to a file the model reads. `/tasks` lists and stops tasks. A foreground command past its timeout moves to the background. Limits: 30 min default and 2 h max in unattended runs (`-p`, CI, cloud); 10 min default for `-p` text prompts; none in a local interactive session. `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` turns it off. Not run locally. Also **local**: `--bg` starts a whole session in the background. | **local**: `codex queue` queues a message for an existing session. A background command inside a session is unchecked. | **local**: `reasonix task list/show/status/events/stop/cancel/monitor` exists, so tasks can be listed and cancelled. What starts a task is unchecked. | **local (tested)**: yes. `run_command` takes `WaitMsBeforeAsync` (500-10000 ms), `IsDaemon` and `NotificationTimeoutSeconds`. A command running past the wait moves to the background and returns a task ID and log reference. `manage_task` supports `list`, `status`, `send_input`, `kill`. The `schedule` tool gives one-shot timers and recurring prompts. |
 | How a finished result reaches the model | unchecked | unchecked | **local**: `task events` and `task monitor` exist. Whether results are pushed to the model is unchecked. | **local (tested)**: the runtime injects a system message with task ID, duration, exit code and stdout (or a truncated preview with a log reference) and wakes the model. No polling. `NotificationTimeoutSeconds` sends a still-running notice. |
 | Can an MCP tool do the same | **local**: `--mcp-config` loads MCP servers. Whether a long MCP call can return early and report later is unchecked. | **local**: `codex mcp add/list/get/remove` manages MCP servers. Long-call behavior unchecked. | **local**: `reasonix mcp add/remove/list/import` manages MCP servers. Long-call behavior unchecked. | **unchecked**: `call_mcp_tool` exposes no background or timeout parameters. Whether the host backgrounds a slow MCP call was not tested. |
 | Native support, so documentation only | unchecked | unchecked | unchecked | **local (tested)**, partial: yes for shell commands (`run_command` + `manage_task`) and timers (`schedule`). Unchecked for arbitrary MCP tools. |
 
 ## Not done
 
-- No documentation was read for any harness. Every unchecked cell needs that
-  read, plus one local test per harness: start a slow command next to a fast
+- Documentation was read only for Claude Code background commands (docs
+  cells above). Every other unchecked cell needs that read, plus one local test per harness: start a slow command next to a fast
   one in one reply, and note when and how each result returns.
 - Antigravity: the slow MCP call test is still unchecked. No Antigravity documentation was read; its `local` cells come from one run and the tool schemas seen in that session.
 - Claude Code's own settings and docs folders were not read: the work machine

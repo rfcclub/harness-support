@@ -61,6 +61,26 @@ export async function readConfig(home) {
 }
 
 /**
+ * Reads the optional `idleCompact` block from <home>/config.json on its own,
+ * so readConfig keeps its stable shape for every existing caller.
+ * Off unless `enabled` is true.
+ */
+export async function readIdleCompactConfig(home) {
+  const raw = await readJson(join(home, "config.json"), {});
+  const cfg = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const ic = cfg.idleCompact && typeof cfg.idleCompact === "object" && !Array.isArray(cfg.idleCompact) ? cfg.idleCompact : {};
+  return {
+    enabled: ic.enabled === true,
+    idleMinutes: positive(ic.idleMinutes, 60),
+    maxPerDay: positive(ic.maxPerDay, 4),
+    serveUrl: typeof ic.serveUrl === "string" && ic.serveUrl ? ic.serveUrl : "",
+    tokenFile: typeof ic.tokenFile === "string" && ic.tokenFile ? ic.tokenFile : "",
+    runtimeId: typeof ic.runtimeId === "string" && ic.runtimeId ? ic.runtimeId : "r1",
+    lastActivityFile: typeof ic.lastActivityFile === "string" && ic.lastActivityFile ? ic.lastActivityFile : "",
+  };
+}
+
+/**
  * Whether a host started in `cwd` may tick. With `onlyIn` set, only a
  * directory equal to or inside one of its entries ticks; unset, every one does.
  */

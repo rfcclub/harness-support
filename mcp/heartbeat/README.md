@@ -17,6 +17,7 @@ No dependencies; Node 20 or newer.
 | `heartbeat_clear_queue` | Empty the queue |
 | `heartbeat_log` / `heartbeat_read_log` | Append to and read today's log |
 | `heartbeat_recall` | Run the configured recall command with a query |
+| `heartbeat_compact` | Idle compaction: compact a session's context after it has been idle for a while. Reports `due`/`disabled`/`not-idle`/`recent`/`daily-budget`; with `idleCompact` configured, requests `POST /rt/<id>/compact` on the serve runtime |
 | `proactive_look` | Fingerprint the collected state; an equal fingerprint means no model call |
 | `proactive_spool` | Spool a prepared proposal for the push gate |
 | `proactive_check` | Apply the push gate to a spooled proposal: `push`, `wait`, `expire` or `drop` |
@@ -94,6 +95,11 @@ Everything lives under `HEARTBEAT_HOME` (default `~/.heartbeat`). Nothing in thi
   ```json
   { "enabled": true, "intervalMinutes": 60, "startDelayMinutes": 5, "promptFile": "<path>", "onlyIn": ["<project dir>"], "model": "<model>", "endpoint": "<url>", "apiKeyEnv": "<VAR NAME>", "format": "anthropic" }
   ```
+- **Idle compaction** (`idleCompact`, off unless `enabled` is true): compact a session's context after it has been idle for a while, the way Claude Code does automatically. A timer in the server checks every `HEARTBEAT_IDLE_COMPACT_CHECK_MS` (default 60000; `0` turns the timer off, the tool still works) and calls `heartbeat_compact`'s rule:
+  ```json
+  { "idleCompact": { "enabled": true, "idleMinutes": 60, "maxPerDay": 4, "serveUrl": "http://127.0.0.1:8787", "tokenFile": "~/.anima/secrets/reasonix-serve-token", "runtimeId": "r1" } }
+  ```
+  It posts `POST /rt/<runtimeId>/compact` with the bearer token (the same route the Telegram bridge's `/compact` uses). A serve build without the route answers 404 and the tool reports `compacted: false` instead of throwing. `HEARTBEAT_SERVE_URL` / `HEARTBEAT_SERVE_TOKEN_FILE` are fallbacks for the two settings.
   `onlyIn` limits ticking to hosts started in those directories (or below them); without it every host ticks.
   `format` is `"anthropic"` (the default) or `"openai"`; for `"openai"` the
   `endpoint` is the base URL and `/chat/completions` is added by the runner.

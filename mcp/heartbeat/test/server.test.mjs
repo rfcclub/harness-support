@@ -54,7 +54,7 @@ test("initialize and tools/list name every heartbeat tool", async () => {
   assert.deepEqual(init.result.capabilities, { tools: {} });
   const list = await s.call("tools/list", {});
   assert.deepEqual(list.result.tools.map((t) => t.name).sort(), [
-    "heartbeat_clear_queue", "heartbeat_enqueue", "heartbeat_log", "heartbeat_prompt",
+    "heartbeat_clear_queue", "heartbeat_compact", "heartbeat_enqueue", "heartbeat_log", "heartbeat_prompt",
     "heartbeat_read_log", "heartbeat_recall", "heartbeat_remove", "heartbeat_sleep", "heartbeat_status",
     "heartbeat_tick", "proactive_check", "proactive_look", "proactive_mark_pushed", "proactive_spool",
     "proactive_spool_list",
@@ -158,4 +158,57 @@ test("wake: nothing is sent while asleep, and a negative check interval falls ba
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(n.messages.some((m) => m.method === "test/wake"), false);
   await n.stop();
+});
+
+test("heartbeat_compact: idle compaction reports when disabled, unconfigured, or due and posts to the serve runtime", async () => {
+  const http = await import("node:http");
+  const home = await tmp();
+  // Disabled by default: not due.
+  const s = start({ HEARTBEAT_HOME: home });
+  const off = JSON.parse((await s.tool("heartbeat_compact", { last_activity_at: Date.now() - 3 * 3_600_000 })).value);
+  assert.equal(off.compacted, false);
+  assert.equal(off.why, "disabled");
+  await s.stop();
+
+  // Enabled with an idle window elapsed, but no serve URL configured yet.
+  await writeFile(join(home, "config.json"), JSON.stringify({ idleCompact: { enabled: true, idleMinutes: 60 } }));
+  const s2 = start({ HEARTBEAT_HOME: home });
+  const noUrl = JSON.parse((await s2.tool("heartbeat_compact", { last_activity_at: Date.now() - 3 * 3_600_000 })).value);
+  assert.equal(noUrl.compacted, false);
+  assert.equal(noUrl.why, "unconfigured");
+  await s2.stop();
+
+  // A stand-in serve runtime answers POST /rt/r1/compact.
+  let hits = 0;
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      hits += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, path: req.url, auth: req.headers.authorization }));
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address();
+  try {
+    const tokenFile = join(home, "serve-token");
+    await writeFile(tokenFile, "tok-abc\n");
+    await writeFile(join(home, "config.json"), JSON.stringify({
+      idleCompact: { enabled: true, idleMinutes: 60, serveUrl: `http://127.0.0.1:${port}`, tokenFile },
+    }));
+    const s3 = start({ HEARTBEAT_HOME: home });
+    const due = JSON.parse((await s3.tool("heartbeat_compact", { last_activity_at: Date.now() - 3 * 3_600_000 })).value);
+    assert.equal(due.compacted, true);
+    assert.equal(due.status, 200);
+    assert.equal(hits, 1);
+    // Right after a compaction the next call is held back by the "recent" window.
+    const again = JSON.parse((await s3.tool("heartbeat_compact", { last_activity_at: Date.now() - 3 * 3_600_000 })).value);
+    assert.equal(again.compacted, false);
+    assert.equal(again.why, "recent");
+    assert.equal(hits, 1);
+    await s3.stop();
+  } finally {
+    server.close();
+  }
 });

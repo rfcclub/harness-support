@@ -7,6 +7,12 @@ import { execFile } from "node:child_process";
 import { createInterface } from "node:readline";
 import * as core from "./lib/core.mjs";
 import * as proactive from "./lib/proactive.mjs";
+import * as idleCompact from "./lib/idle-compact.mjs";
+
+async function readLastActivity(home, file) {
+  if (file) return idleCompact.readLastActivity(file);
+  return null;
+}
 
 const VERSION = "0.3.1";
 const home = core.heartbeatHome();
@@ -120,6 +126,56 @@ const tools = {
     description: "Read today's heartbeat log",
     inputSchema: { type: "object", properties: {} },
     run: async () => text((await core.readLog(home)) || "(no entries today)"),
+  },
+  heartbeat_compact: {
+    description: "Compact an idle session's context after it has been idle for a while (idle compaction). Reports whether a compaction is due and, with the configured serve URL and token, requests it.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        last_activity_at: { type: "number", description: "Epoch ms of the session's last activity; null means idle since start" },
+        force: { type: "boolean", description: "Compact now even if the idle window has not elapsed" },
+        runtime_id: { type: "string", description: "Reasonix serve runtime id (default from config or r1)" },
+      },
+    },
+    run: async ({ last_activity_at, force, runtime_id }) => {
+      const state = await core.readState(home);
+      const ic = await core.readIdleCompactConfig(home);
+      const idleMinutes = core.positive(ic.idleMinutes, idleCompact.DEFAULT_IDLE_MINUTES);
+      const maxPerDay = core.positive(ic.maxPerDay, idleCompact.DEFAULT_MAX_COMPACTS_PER_DAY);
+      const serveUrl = ic.serveUrl || process.env.HEARTBEAT_SERVE_URL || "";
+      const runtimeId = runtime_id || ic.runtimeId || process.env.HEARTBEAT_RUNTIME_ID || "r1";
+      const tokenFile = ic.tokenFile || process.env.HEARTBEAT_SERVE_TOKEN_FILE || "";
+      const now = Date.now();
+      const lastActivityAt = typeof last_activity_at === "number" ? last_activity_at : null;
+      const lastCompactAt = state.idle_compact_at ? Date.parse(state.idle_compact_at) : null;
+      const day = new Date(now).toISOString().slice(0, 10);
+      const compactsToday = state.idle_compact_day === day ? (Number(state.idle_compact_count) || 0) : 0;
+      const decision = force
+        ? { due: true, why: "forced" }
+        : idleCompact.idleCompactDue({
+            now,
+            lastActivityAt,
+            lastCompactAt,
+            compactsToday,
+            enabled: ic.enabled === true,
+            idleMinutes,
+            maxPerDay,
+          });
+      if (!decision.due) return text({ compacted: false, ...decision });
+      if (!serveUrl) return text({ compacted: false, why: "unconfigured", decision: decision.why });
+      const token = await idleCompact.readTokenFile(tokenFile);
+      if (!token) return text({ compacted: false, why: "no-token", decision: decision.why });
+      const result = await idleCompact.compactRuntime({ serveUrl, runtimeId, token });
+      if (result.ok) {
+        await core.writeState(home, {
+          idle_compact_at: new Date(now).toISOString(),
+          idle_compact_day: day,
+          idle_compact_count: compactsToday + 1,
+        });
+        await core.appendLog(home, `idle-compact: runtime ${runtimeId} compacted (${decision.why})`);
+      }
+      return text({ compacted: result.ok, decision: decision.why, status: result.status, ...(result.ok ? {} : { error: result.error ?? result.body }) });
+    },
   },
   heartbeat_recall: {
     description: "Query the configured memory recall command (HEARTBEAT_RECALL_ARGV) before acting on a tick",
@@ -259,6 +315,51 @@ if (wakeMethod) {
   wakeTimer = setInterval(() => wakeIfDue().catch((err) => process.stderr.write(`heartbeat wake failed: ${err?.message ?? err}\n`)), wakeCheckMs);
 }
 
+// Optional idle compaction: when config.json has `idleCompact.enabled`, poll
+// the same way the wake timer does and ask the serve runtime to compact when
+// the session has been idle long enough. Off unless enabled.
+const idleCompactCheckMs = core.positive(process.env.HEARTBEAT_IDLE_COMPACT_CHECK_MS, 60_000);
+let compacting = false;
+async function compactIfDue() {
+  if (compacting) return;
+  compacting = true;
+  try {
+    const cfg = await core.readConfig(home);
+    const ic = await core.readIdleCompactConfig(home);
+    if (!ic.enabled) return;
+    if (!core.allowedHere(cfg, process.cwd())) return;
+    const state = await core.readState(home);
+    const now = Date.now();
+    // The best shared signal is the last tick this server recorded; a harness
+    // with a finer activity clock can point `idleCompact.lastActivityFile` at
+    // a JSON file carrying `lastTickAt`/`last_activity_at` (epoch ms or ISO).
+    const lastActivityAt = await readLastActivity(home, ic.lastActivityFile) ?? (state.last_tick ? Date.parse(state.last_tick) : null);
+    const lastCompactAt = state.idle_compact_at ? Date.parse(state.idle_compact_at) : null;
+    const day = new Date(now).toISOString().slice(0, 10);
+    const compactsToday = state.idle_compact_day === day ? (Number(state.idle_compact_count) || 0) : 0;
+    const decision = idleCompact.idleCompactDue({
+      now, lastActivityAt, lastCompactAt, compactsToday,
+      enabled: true, idleMinutes: ic.idleMinutes, maxPerDay: ic.maxPerDay,
+    });
+    if (!decision.due) return;
+    const serveUrl = ic.serveUrl || process.env.HEARTBEAT_SERVE_URL || "";
+    const tokenFile = ic.tokenFile || process.env.HEARTBEAT_SERVE_TOKEN_FILE || "";
+    const token = await idleCompact.readTokenFile(tokenFile);
+    if (!serveUrl || !token) return;
+    const result = await idleCompact.compactRuntime({ serveUrl, runtimeId: ic.runtimeId, token });
+    if (result.ok) {
+      await core.writeState(home, { idle_compact_at: new Date(now).toISOString(), idle_compact_day: day, idle_compact_count: compactsToday + 1 });
+      await core.appendLog(home, `idle-compact: runtime ${ic.runtimeId} compacted (${decision.why})`);
+    }
+  } finally {
+    compacting = false;
+  }
+}
+let compactTimer = null;
+if (process.env.HEARTBEAT_IDLE_COMPACT_CHECK_MS !== "0") {
+  compactTimer = setInterval(() => compactIfDue().catch((err) => process.stderr.write(`heartbeat idle-compact failed: ${err?.message ?? err}\n`)), idleCompactCheckMs);
+}
+
 const rl = createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   if (!line.trim()) return;
@@ -272,5 +373,6 @@ rl.on("line", (line) => {
 });
 rl.on("close", () => {
   if (wakeTimer) clearInterval(wakeTimer);
+  if (compactTimer) clearInterval(compactTimer);
   process.exit(0);
 });
